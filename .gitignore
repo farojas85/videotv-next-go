@@ -1,0 +1,15 @@
+# Dependencies & Build outputs
+frontend-next/node_modules/
+frontend-next/.next/
+backend-go/bin/
+
+# Environment & local benchmark artifacts
+.env
+.env.*
+benchmarks/loadtest_users.json
+benchmarks/loadtest_items.json
+
+# OS / Editors
+.DS_Store
+*.log
+*.tsbuildinfo

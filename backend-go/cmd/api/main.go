@@ -1,0 +1,111 @@
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"videotv-backend/internal/config"
+	"videotv-backend/internal/handlers"
+	"videotv-backend/internal/r2"
+	"videotv-backend/internal/telemetry"
+)
+
+func main() {
+	cfg := config.Load()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		log.Fatalf("pgxpool init failed: %v", err)
+	}
+	defer pool.Close()
+
+	tp := telemetry.NewWorkerPool(cfg.JellyfinURL, cfg.JellyfinAPIKey, 4, 256)
+	tp.Start(ctx, 4)
+	defer tp.Close()
+
+	r2Client := r2.NewClient(cfg.R2AccessKey, cfg.R2SecretKey, cfg.R2Bucket, cfg.R2Endpoint)
+	api := handlers.NewAPI(pool, cfg, r2Client, tp)
+
+	r := chi.NewRouter()
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.RealIP)
+	r.Use(corsMiddleware)
+
+	r.Get("/up", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	r.Route("/api", func(r chi.Router) {
+		r.Post("/auth/login", api.Login)
+
+		r.Group(func(r chi.Router) {
+			r.Use(api.RequireAuth)
+
+			r.Get("/auth/user", api.Me)
+			r.Get("/profiles", api.ListProfiles)
+			r.Post("/profiles", api.CreateProfile)
+			r.Delete("/profiles/{id}", api.DeleteProfile)
+			r.Post("/profiles/{id}/verify-pin", api.VerifyPin)
+			r.Post("/my-list/toggle", api.ToggleMyList)
+
+			r.Get("/home", api.Home)
+			r.Get("/stream/home", api.Home)
+			r.Get("/stream/{itemId}", api.ShowStream)
+			r.Post("/progress", api.UpdateProgress)
+
+			r.Route("/admin/media", func(r chi.Router) {
+				r.Use(api.RequireAdmin)
+				r.Get("/catalog", api.AdminCatalog)
+				r.Delete("/catalog/{itemId}", api.DeleteCatalogItem)
+				r.Post("/presigned-upload-url", api.PresignedUploadURL)
+			})
+		})
+	})
+
+	srv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		log.Printf("VideoTV Go API listening on :%s", cfg.Port)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Profile-Id")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

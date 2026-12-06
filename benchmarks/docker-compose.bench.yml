@@ -1,0 +1,15 @@
+# Limita el stack Go + Next.js a exactamente 2.00 vCPUs para comparativa justa
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5435:5432"
+    cpus: "0.75"
+    mem_limit: 2g
+
+  api:
+    cpus: "1.00"
+    mem_limit: 2g
+
+  nginx:
+    cpus: "0.25"
+    mem_limit: 512m

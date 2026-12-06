@@ -1,0 +1,855 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
+
+	"videotv-backend/internal/auth"
+	"videotv-backend/internal/config"
+	"videotv-backend/internal/r2"
+	"videotv-backend/internal/telemetry"
+)
+
+type ctxKey string
+
+const claimsKey ctxKey = "jwt_claims"
+
+var kidsRatings = []string{"G", "TV-Y", "TV-Y7", "TV-G", "PG"}
+var pinRegex = regexp.MustCompile(`^\d{4}$`)
+var itemIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+type MediaItem struct {
+	JellyfinItemID   string         `json:"jellyfin_item_id"`
+	Title            string         `json:"title"`
+	Overview         *string        `json:"overview"`
+	Year             *int           `json:"year"`
+	Rating           *string        `json:"rating"`
+	Genres           []string       `json:"genres"`
+	Type             string         `json:"type"`
+	PrimaryImageURL  *string        `json:"primary_image_url,omitempty"`
+	BackdropImageURL *string        `json:"backdrop_image_url,omitempty"`
+	Metadata         map[string]any `json:"metadata,omitempty"`
+}
+
+type globalCatalogCache struct {
+	featured []MediaItem
+	movies   []MediaItem
+	series   []MediaItem
+	genres   []map[string]any
+	expires  time.Time
+}
+
+type API struct {
+	db           *pgxpool.Pool
+	cfg          config.Config
+	r2           *r2.Client
+	telemetry    *telemetry.WorkerPool
+	loginLimiter *auth.KeyLimiter
+	pinLimiter   *auth.KeyLimiter
+
+	cacheMu sync.RWMutex
+	cache   map[string]globalCatalogCache
+}
+
+func NewAPI(db *pgxpool.Pool, cfg config.Config, r2Client *r2.Client, tp *telemetry.WorkerPool) *API {
+	return &API{
+		db:           db,
+		cfg:          cfg,
+		r2:           r2Client,
+		telemetry:    tp,
+		loginLimiter: auth.NewKeyLimiter(rate.Every(6*time.Second), 10),
+		pinLimiter:   auth.NewKeyLimiter(rate.Every(12*time.Second), 5),
+		cache:        make(map[string]globalCatalogCache),
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (a *API) RequireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := auth.ExtractBearer(r)
+		if tok == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Unauthenticated."})
+			return
+		}
+		claims, err := auth.ParseToken(a.cfg.JWTSecret, tok)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Invalid token."})
+			return
+		}
+		ctx := context.WithValue(r.Context(), claimsKey, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (a *API) RequireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims, _ := r.Context().Value(claimsKey).(*auth.Claims)
+		if claims == nil || !claims.IsAdmin {
+			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden."})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *API) Login(w http.ResponseWriter, r *http.Request) {
+	if !a.loginLimiter.Allow(r.RemoteAddr) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"status": "error", "message": "Too many login attempts."})
+		return
+	}
+
+	var body struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Email == "" || body.Password == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Email and password required."})
+		return
+	}
+
+	var id, name, email, passHash, subStatus string
+	var isAdmin bool
+	err := a.db.QueryRow(r.Context(),
+		`SELECT id::text, name, email, password, subscription_status, is_admin FROM users WHERE email = $1`,
+		strings.TrimSpace(body.Email),
+	).Scan(&id, &name, &email, &passHash, &subStatus, &isAdmin)
+
+	if err != nil || !auth.VerifyBcrypt(body.Password, passHash) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Invalid credentials."})
+		return
+	}
+
+	tok, err := auth.SignToken(a.cfg.JWTSecret, id, email, isAdmin, 24*time.Hour)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Token generation failed."})
+		return
+	}
+
+	profiles, _ := a.fetchUserProfiles(r.Context(), id)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "success",
+		"token":  tok,
+		"user": map[string]any{
+			"id":                  id,
+			"name":                name,
+			"email":               email,
+			"subscription_status": subStatus,
+			"is_admin":            isAdmin,
+		},
+		"profiles": profiles,
+	})
+}
+
+func (a *API) Me(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	var name, subStatus string
+	var isAdmin bool
+	err := a.db.QueryRow(r.Context(),
+		`SELECT name, subscription_status, is_admin FROM users WHERE id = $1`,
+		claims.UserID,
+	).Scan(&name, &subStatus, &isAdmin)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "User not found."})
+		return
+	}
+	profiles, _ := a.fetchUserProfiles(r.Context(), claims.UserID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "success",
+		"user": map[string]any{
+			"id":                  claims.UserID,
+			"name":                name,
+			"email":               claims.Email,
+			"subscription_status": subStatus,
+			"is_admin":            isAdmin,
+		},
+		"profiles": profiles,
+	})
+}
+
+func (a *API) fetchUserProfiles(ctx context.Context, userID string) ([]map[string]any, error) {
+	rows, err := a.db.Query(ctx,
+		`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin, preferences
+		 FROM profiles WHERE user_id = $1 ORDER BY created_at ASC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []map[string]any{}
+	for rows.Next() {
+		var pid, pname string
+		var avatar *string
+		var isKids, hasPin bool
+		var prefsRaw []byte
+		if err := rows.Scan(&pid, &pname, &avatar, &isKids, &hasPin, &prefsRaw); err != nil {
+			continue
+		}
+		var prefs any
+		_ = json.Unmarshal(prefsRaw, &prefs)
+		out = append(out, map[string]any{
+			"id":          pid,
+			"name":        pname,
+			"avatar_url":  avatar,
+			"is_kids":     isKids,
+			"has_pin":     hasPin,
+			"preferences": prefs,
+		})
+	}
+	return out, nil
+}
+
+func (a *API) ListProfiles(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	profiles, err := a.fetchUserProfiles(r.Context(), claims.UserID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Failed to load profiles."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":          "success",
+		"can_create_more": len(profiles) < 5,
+		"data":            profiles,
+	})
+}
+
+func (a *API) CreateProfile(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	var body struct {
+		Name   string `json:"name"`
+		IsKids bool   `json:"is_kids"`
+		Pin    string `json:"pin"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Name is required."})
+		return
+	}
+	if body.Pin != "" && !pinRegex.MatchString(body.Pin) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "PIN must be 4 digits."})
+		return
+	}
+
+	var pinHash *string
+	if body.Pin != "" {
+		h, err := auth.HashBcrypt(body.Pin)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "PIN hash error."})
+			return
+		}
+		pinHash = &h
+	}
+
+	tx, err := a.db.Begin(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "DB error."})
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	// Lock user row to prevent TOCTOU race on 5-profile limit
+	var lockedID string
+	if err := tx.QueryRow(r.Context(), `SELECT id::text FROM users WHERE id = $1 FOR UPDATE`, claims.UserID).Scan(&lockedID); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "User not found."})
+		return
+	}
+
+	var count int
+	_ = tx.QueryRow(r.Context(), `SELECT COUNT(*) FROM profiles WHERE user_id = $1`, claims.UserID).Scan(&count)
+	if count >= 5 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Max 5 profiles allowed."})
+		return
+	}
+
+	var newID string
+	avatar := "https://api.dicebear.com/7.x/bottts/svg?seed=" + strings.TrimSpace(body.Name)
+	err = tx.QueryRow(r.Context(),
+		`INSERT INTO profiles (id, user_id, name, avatar_url, is_kids, pin, preferences, created_at, updated_at)
+		 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, '{"audio_language":"es"}'::jsonb, NOW(), NOW())
+		 RETURNING id::text`,
+		claims.UserID, strings.TrimSpace(body.Name), avatar, body.IsKids, pinHash,
+	).Scan(&newID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Create failed."})
+		return
+	}
+	_ = tx.Commit(r.Context())
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"status": "success",
+		"data": map[string]any{
+			"id":      newID,
+			"name":    strings.TrimSpace(body.Name),
+			"is_kids": body.IsKids,
+			"has_pin": pinHash != nil,
+		},
+	})
+}
+
+func (a *API) DeleteProfile(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	profileID := chi.URLParam(r, "id")
+	var body struct {
+		CurrentPin string `json:"current_pin"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	tx, err := a.db.Begin(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "DB error."})
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var lockedID string
+	_ = tx.QueryRow(r.Context(), `SELECT id::text FROM users WHERE id = $1 FOR UPDATE`, claims.UserID).Scan(&lockedID)
+
+	var count int
+	_ = tx.QueryRow(r.Context(), `SELECT COUNT(*) FROM profiles WHERE user_id = $1`, claims.UserID).Scan(&count)
+	if count <= 1 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Cannot delete the last profile."})
+		return
+	}
+
+	var pinHash *string
+	err = tx.QueryRow(r.Context(), `SELECT pin FROM profiles WHERE id = $1 AND user_id = $2`, profileID, claims.UserID).Scan(&pinHash)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Profile not found."})
+		return
+	}
+	if pinHash != nil && *pinHash != "" && !auth.VerifyBcrypt(body.CurrentPin, *pinHash) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Current PIN required."})
+		return
+	}
+
+	_, _ = tx.Exec(r.Context(), `DELETE FROM profiles WHERE id = $1 AND user_id = $2`, profileID, claims.UserID)
+	_ = tx.Commit(r.Context())
+	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "Profile deleted."})
+}
+
+func (a *API) VerifyPin(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	profileID := chi.URLParam(r, "id")
+
+	if !a.pinLimiter.Allow(claims.UserID + ":" + profileID) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"status": "error", "message": "Too many PIN attempts."})
+		return
+	}
+
+	var body struct {
+		Pin string `json:"pin"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Pin == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "PIN required."})
+		return
+	}
+
+	var pinHash *string
+	err := a.db.QueryRow(r.Context(), `SELECT pin FROM profiles WHERE id = $1 AND user_id = $2`, profileID, claims.UserID).Scan(&pinHash)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Profile not found."})
+		return
+	}
+	if pinHash != nil && *pinHash != "" && !auth.VerifyBcrypt(body.Pin, *pinHash) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Invalid PIN."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "PIN verified."})
+}
+
+func (a *API) resolveProfile(ctx context.Context, userID string, r *http.Request) (id, name string, isKids bool, err error) {
+	reqProfile := r.Header.Get("X-Profile-Id")
+	if reqProfile == "" {
+		reqProfile = r.URL.Query().Get("profile_id")
+	}
+	if reqProfile != "" {
+		err = a.db.QueryRow(ctx, `SELECT id::text, name, is_kids FROM profiles WHERE id = $1 AND user_id = $2`, reqProfile, userID).Scan(&id, &name, &isKids)
+		if err == nil {
+			return id, name, isKids, nil
+		}
+	}
+	err = a.db.QueryRow(ctx, `SELECT id::text, name, is_kids FROM profiles WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1`, userID).Scan(&id, &name, &isKids)
+	return id, name, isKids, err
+}
+
+func (a *API) Home(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	profileID, profileName, isKids, err := a.resolveProfile(r.Context(), claims.UserID, r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "No profile found."})
+		return
+	}
+
+	var (
+		global           globalCatalogCache
+		continueWatching []map[string]any
+		myList           []MediaItem
+		myListIDs        []string
+	)
+
+	// Run 3 independent queries concurrently via errgroup goroutines
+	g, ctx := errgroup.WithContext(r.Context())
+
+	g.Go(func() error {
+		var ferr error
+		global, ferr = a.getGlobalCatalog(ctx, isKids)
+		return ferr
+	})
+
+	g.Go(func() error {
+		continueWatching, _ = a.fetchContinueWatching(ctx, profileID, isKids)
+		return nil
+	})
+
+	g.Go(func() error {
+		myList, myListIDs, _ = a.fetchMyList(ctx, profileID, isKids)
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Catalog query failed."})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "success",
+		"profile": map[string]any{
+			"id":      profileID,
+			"name":    profileName,
+			"is_kids": isKids,
+		},
+		"my_list_ids": myListIDs,
+		"data": map[string]any{
+			"featured":          global.featured,
+			"continue_watching": continueWatching,
+			"my_list":           myList,
+			"movies":            global.movies,
+			"series":            global.series,
+			"genres":            global.genres,
+		},
+	})
+}
+
+func (a *API) getGlobalCatalog(ctx context.Context, isKids bool) (globalCatalogCache, error) {
+	key := "adult"
+	if isKids {
+		key = "kids"
+	}
+
+	a.cacheMu.RLock()
+	cached, ok := a.cache[key]
+	a.cacheMu.RUnlock()
+	if ok && time.Now().Before(cached.expires) {
+		return cached, nil
+	}
+
+	ratingFilter := ""
+	if isKids {
+		ratingFilter = " WHERE rating = ANY($1)"
+	}
+
+	queryList := func(extraWhere, orderBy string, limit int) ([]MediaItem, error) {
+		sql := `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl' FROM media_catalog`
+		var args []any
+		if isKids {
+			sql += ratingFilter
+			args = append(args, kidsRatings)
+			if extraWhere != "" {
+				sql += " AND " + extraWhere
+			}
+		} else if extraWhere != "" {
+			sql += " WHERE " + extraWhere
+		}
+		sql += " ORDER BY " + orderBy + " LIMIT " + itoa(limit)
+
+		rows, err := a.db.Query(ctx, sql, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		items := []MediaItem{}
+		for rows.Next() {
+			var it MediaItem
+			var gRaw []byte
+			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+				_ = json.Unmarshal(gRaw, &it.Genres)
+				items = append(items, it)
+			}
+		}
+		return items, nil
+	}
+
+	featured, err := queryList("", "synced_at DESC", 5)
+	if err != nil {
+		return globalCatalogCache{}, err
+	}
+	movies, _ := queryList("type = 'Movie'", "year DESC", 20)
+	series, _ := queryList("type = 'Series'", "year DESC", 20)
+
+	genresList := []string{"Acción", "Animación", "Comedia", "Drama", "Ciencia Ficción"}
+	byGenre := []map[string]any{}
+	for _, gname := range genresList {
+		items, _ := queryList("genres @> '\""+gname+"\"'::jsonb", "year DESC", 12)
+		if len(items) > 0 {
+			byGenre = append(byGenre, map[string]any{"genre": gname, "items": items})
+		}
+	}
+
+	res := globalCatalogCache{
+		featured: featured,
+		movies:   movies,
+		series:   series,
+		genres:   byGenre,
+		expires:  time.Now().Add(5 * time.Minute),
+	}
+	a.cacheMu.Lock()
+	a.cache[key] = res
+	a.cacheMu.Unlock()
+	return res, nil
+}
+
+func (a *API) fetchContinueWatching(ctx context.Context, profileID string, isKids bool) ([]map[string]any, error) {
+	sql := `SELECT w.id::text, w.position_seconds, w.position_ticks, w.percentage, m.jellyfin_item_id, m.title, m.overview, m.year, m.rating, m.genres, m.type, m.metadata->>'PrimaryImageUrl', m.metadata->>'BackdropImageUrl'
+	        FROM watch_history w JOIN media_catalog m ON m.jellyfin_item_id = w.jellyfin_item_id
+	        WHERE w.profile_id = $1 AND w.completed = false AND w.percentage > 0`
+	args := []any{profileID}
+	if isKids {
+		sql += ` AND m.rating = ANY($2)`
+		args = append(args, kidsRatings)
+	}
+	sql += ` ORDER BY w.last_watched_at DESC LIMIT 12`
+
+	rows, err := a.db.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var hid string
+		var posSec int
+		var posTicks int64
+		var pct float64
+		var it MediaItem
+		var gRaw []byte
+		if err := rows.Scan(&hid, &posSec, &posTicks, &pct, &it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+			_ = json.Unmarshal(gRaw, &it.Genres)
+			out = append(out, map[string]any{
+				"progress_id":      hid,
+				"position_seconds": posSec,
+				"position_ticks":   posTicks,
+				"percentage":       pct,
+				"item":             it,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (a *API) fetchMyList(ctx context.Context, profileID string, isKids bool) ([]MediaItem, []string, error) {
+	sql := `SELECT m.jellyfin_item_id, m.title, m.overview, m.year, m.rating, m.genres, m.type, m.metadata->>'PrimaryImageUrl', m.metadata->>'BackdropImageUrl'
+	        FROM my_list l JOIN media_catalog m ON m.jellyfin_item_id = l.jellyfin_item_id
+	        WHERE l.profile_id = $1`
+	args := []any{profileID}
+	if isKids {
+		sql += ` AND m.rating = ANY($2)`
+		args = append(args, kidsRatings)
+	}
+	sql += ` ORDER BY l.added_at DESC LIMIT 20`
+
+	rows, err := a.db.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	items := []MediaItem{}
+	ids := []string{}
+	for rows.Next() {
+		var it MediaItem
+		var gRaw []byte
+		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+			_ = json.Unmarshal(gRaw, &it.Genres)
+			items = append(items, it)
+			ids = append(ids, it.JellyfinItemID)
+		}
+	}
+	return items, ids, nil
+}
+
+func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
+	itemID := chi.URLParam(r, "itemId")
+	if !itemIDRegex.MatchString(itemID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "Invalid itemId."})
+		return
+	}
+
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	profileID, _, isKids, _ := a.resolveProfile(r.Context(), claims.UserID, r)
+
+	var it MediaItem
+	var gRaw, mRaw []byte
+	err := a.db.QueryRow(r.Context(),
+		`SELECT jellyfin_item_id, title, overview, year, rating, genres, type, metadata FROM media_catalog WHERE jellyfin_item_id = $1`,
+		itemID,
+	).Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &mRaw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Media not found."})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "DB error."})
+		return
+	}
+	_ = json.Unmarshal(gRaw, &it.Genres)
+	_ = json.Unmarshal(mRaw, &it.Metadata)
+
+	// Strict Kids check (blocks NULL ratings too)
+	if isKids && (it.Rating == nil || !contains(kidsRatings, *it.Rating)) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Blocked by Kids parental filter."})
+		return
+	}
+
+	// Direct Cloudflare R2 Presigned GET URL (4h TTL, never exposes JELLYFIN_API_KEY)
+	mediaPath, _ := it.Metadata["Path"].(string)
+	if mediaPath == "" {
+		mediaPath = "movies/" + it.Title + "/" + it.Title + ".mp4"
+	}
+	r2Key := r2.KeyFromMediaPath(mediaPath)
+	directR2URL, err := a.r2.PresignGet(r.Context(), r2Key, 4*time.Hour)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"status": "error", "message": "Failed to sign R2 stream URL."})
+		return
+	}
+
+	var posSec int
+	var pct float64
+	_ = a.db.QueryRow(r.Context(),
+		`SELECT position_seconds, percentage FROM watch_history WHERE profile_id = $1 AND jellyfin_item_id = $2`,
+		profileID, itemID,
+	).Scan(&posSec, &pct)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "success",
+		"data": map[string]any{
+			"media": it,
+			"stream": map[string]any{
+				"direct_stream_url": directR2URL,
+				"fallback_hls_url":  it.Metadata["DemoHlsUrl"],
+				"r2_key":            r2Key,
+			},
+			"progress": map[string]any{
+				"position_seconds": posSec,
+				"percentage":       pct,
+			},
+		},
+	})
+}
+
+func (a *API) UpdateProgress(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	var body struct {
+		ProfileID       string  `json:"profile_id"`
+		JellyfinItemID  string  `json:"jellyfin_item_id"`
+		PositionSeconds int     `json:"position_seconds"`
+		Percentage      float64 `json:"percentage"`
+		Completed       *bool   `json:"completed"`
+		IsPaused        bool    `json:"is_paused"`
+		PlaySessionID   string  `json:"play_session_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ProfileID == "" || body.JellyfinItemID == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Invalid progress payload."})
+		return
+	}
+
+	var owned bool
+	_ = a.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM profiles WHERE id = $1 AND user_id = $2)`, body.ProfileID, claims.UserID).Scan(&owned)
+	if !owned {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Profile does not belong to user."})
+		return
+	}
+
+	completed := body.Percentage >= 90.0
+	if body.Completed != nil {
+		completed = *body.Completed
+	}
+	ticks := int64(body.PositionSeconds) * 10000000
+
+	_, err := a.db.Exec(r.Context(),
+		`INSERT INTO watch_history (id, profile_id, jellyfin_item_id, position_seconds, position_ticks, percentage, completed, last_watched_at, created_at, updated_at)
+		 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, NOW(), NOW(), NOW())
+		 ON CONFLICT (profile_id, jellyfin_item_id) DO UPDATE SET
+		   position_seconds = EXCLUDED.position_seconds,
+		   position_ticks = EXCLUDED.position_ticks,
+		   percentage = EXCLUDED.percentage,
+		   completed = EXCLUDED.completed,
+		   last_watched_at = NOW(),
+		   updated_at = NOW()`,
+		body.ProfileID, body.JellyfinItemID, body.PositionSeconds, ticks, body.Percentage, completed,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Failed to save progress."})
+		return
+	}
+
+	// Non-blocking goroutine worker pool report to Jellyfin
+	a.telemetry.Enqueue(telemetry.ProgressEvent{
+		ItemID:        body.JellyfinItemID,
+		PositionTicks: ticks,
+		Completed:     completed,
+		IsPaused:      body.IsPaused,
+		PlaySessionID: body.PlaySessionID,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"message": "Progress updated.",
+	})
+}
+
+func (a *API) ToggleMyList(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	var body struct {
+		ProfileID      string `json:"profile_id"`
+		JellyfinItemID string `json:"jellyfin_item_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ProfileID == "" || body.JellyfinItemID == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Invalid payload."})
+		return
+	}
+
+	var owned bool
+	_ = a.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM profiles WHERE id = $1 AND user_id = $2)`, body.ProfileID, claims.UserID).Scan(&owned)
+	if !owned {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden profile."})
+		return
+	}
+
+	tag, _ := a.db.Exec(r.Context(), `DELETE FROM my_list WHERE profile_id = $1 AND jellyfin_item_id = $2`, body.ProfileID, body.JellyfinItemID)
+	if tag.RowsAffected() > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "success", "in_my_list": false})
+		return
+	}
+
+	_, err := a.db.Exec(r.Context(),
+		`INSERT INTO my_list (id, profile_id, jellyfin_item_id, added_at, created_at, updated_at)
+		 VALUES (gen_random_uuid(), $1, $2, NOW(), NOW(), NOW())`,
+		body.ProfileID, body.JellyfinItemID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Toggle failed."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "success", "in_my_list": true})
+}
+
+func (a *API) PresignedUploadURL(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Type             string `json:"type"`
+		Title            string `json:"title"`
+		Year             int    `json:"year"`
+		Filename         string `json:"filename"`
+		Season           int    `json:"season"`
+		Episode          int    `json:"episode"`
+		EpisodeTitle     string `json:"episode_title"`
+		SubtitleLanguage string `json:"subtitle_language"`
+		ExpiresMinutes   int    `json:"expires_in_minutes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Title == "" || body.Filename == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Missing fields."})
+		return
+	}
+	if body.ExpiresMinutes < 5 || body.ExpiresMinutes > 360 {
+		body.ExpiresMinutes = 30
+	}
+
+	key, contentType, err := r2.BuildMediaKey(body.Type, body.Title, body.Year, body.Season, body.Episode, body.EpisodeTitle, body.Filename, body.SubtitleLanguage)
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": err.Error()})
+		return
+	}
+
+	url, err := a.r2.PresignPut(r.Context(), key, contentType, time.Duration(body.ExpiresMinutes)*time.Minute)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error", "message": "R2 presign failed."})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "success",
+		"target_path": key,
+		"method":      "PUT",
+		"upload_url":  url,
+		"headers":     map[string]string{"Content-Type": contentType},
+	})
+}
+
+func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
+	rows, err := a.db.Query(r.Context(), `SELECT jellyfin_item_id, title, overview, year, rating, genres, type FROM media_catalog ORDER BY synced_at DESC LIMIT 100`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "DB error."})
+		return
+	}
+	defer rows.Close()
+
+	items := []MediaItem{}
+	for rows.Next() {
+		var it MediaItem
+		var gRaw []byte
+		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type); err == nil {
+			_ = json.Unmarshal(gRaw, &it.Genres)
+			items = append(items, it)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "success", "data": items})
+}
+
+func (a *API) DeleteCatalogItem(w http.ResponseWriter, r *http.Request) {
+	itemID := chi.URLParam(r, "itemId")
+	tag, err := a.db.Exec(r.Context(), `DELETE FROM media_catalog WHERE jellyfin_item_id = $1`, itemID)
+	if err != nil || tag.RowsAffected() == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Item not found."})
+		return
+	}
+	a.cacheMu.Lock()
+	a.cache = make(map[string]globalCatalogCache)
+	a.cacheMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "Item deleted."})
+}
+
+func contains(list []string, target string) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	buf := [12]byte{}
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
