@@ -20,3 +20,40 @@ docker exec -i videotv-go-postgres psql -U postgres -d videotv < init.sql
 Acceso local: `http://127.0.0.1:8090`
 - **Usuario inicial:** `admin@videotv.app` / `admin123456`
 - **Perfiles:** `Principal` (adulto) y `Kids` (PIN: `1234`)
+
+## Despliegue sin Docker (Bare-Metal)
+
+Requisitos en el servidor: **Go 1.24+**, **Node.js 20+**, **PostgreSQL 16** y **Nginx**.
+
+### 1. Base de datos PostgreSQL
+```bash
+sudo -u postgres createdb videotv
+sudo -u postgres psql -d videotv -f deploy/init.sql
+```
+
+### 2. Backend Go
+```bash
+cd backend-go
+go build -ldflags="-s -w" -o bin/videotv-api ./cmd/api
+
+export PORT=8080
+export DATABASE_URL="postgres://postgres:TU_PASSWORD@127.0.0.1:5432/videotv?sslmode=disable"
+export JWT_SECRET="cambia-este-secreto-en-produccion"
+export CLOUDFLARE_R2_ACCESS_KEY_ID="tu_access_key"
+export CLOUDFLARE_R2_SECRET_ACCESS_KEY="tu_secret_key"
+export CLOUDFLARE_R2_BUCKET="videotv-media"
+export CLOUDFLARE_R2_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+
+./bin/videotv-api
+```
+
+### 3. Frontend Next.js 16.5
+```bash
+cd frontend-next
+npm ci
+npm run build
+PORT=3000 npm start
+```
+
+### 4. Nginx y límites en `systemd` (opcional para VPS compartido)
+En tu bloque `server` de Nginx del host, apunta `/api/` y `/up` a `http://127.0.0.1:8080` y `/` a `http://127.0.0.1:3000` (puedes tomar como base `deploy/nginx.conf`). Si compartes el VPS con otra aplicación, limita el servicio en `systemd` con `CPUQuota=100%` y `MemoryMax=2G`.
