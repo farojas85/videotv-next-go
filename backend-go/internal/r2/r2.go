@@ -2,7 +2,9 @@ package r2
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -25,8 +27,18 @@ var allowedExtensions = map[string]string{
 	"vtt":  "text/vtt",
 }
 
+var errNotConfigured = errors.New("r2 client not configured")
+
+type ObjectInfo struct {
+	Key          string
+	Size         int64
+	LastModified time.Time
+	ETag         string
+}
+
 type Client struct {
 	bucket    string
+	s3        *s3.Client
 	presigner *s3.PresignClient
 }
 
@@ -44,8 +56,13 @@ func NewClient(accessKey, secretKey, bucket, endpoint string) *Client {
 	})
 	return &Client{
 		bucket:    bucket,
+		s3:        s3Client,
 		presigner: s3.NewPresignClient(s3Client),
 	}
+}
+
+func (c *Client) IsConfigured() bool {
+	return c != nil && c.s3 != nil && c.presigner != nil
 }
 
 func SanitizeSegment(s string) string {
@@ -122,4 +139,49 @@ func (c *Client) PresignPut(ctx context.Context, key, contentType string, ttl ti
 		return "", err
 	}
 	return res.URL, nil
+}
+
+func (c *Client) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	if !c.IsConfigured() {
+		return nil, errNotConfigured
+	}
+	input := &s3.ListObjectsV2Input{
+		Bucket: aws.String(c.bucket),
+	}
+	if prefix != "" {
+		input.Prefix = aws.String(prefix)
+	}
+	paginator := s3.NewListObjectsV2Paginator(c.s3, input)
+	var objects []ObjectInfo
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, obj := range page.Contents {
+			info := ObjectInfo{
+				Key:  aws.ToString(obj.Key),
+				Size: aws.ToInt64(obj.Size),
+				ETag: strings.Trim(aws.ToString(obj.ETag), `"`),
+			}
+			if obj.LastModified != nil {
+				info.LastModified = *obj.LastModified
+			}
+			objects = append(objects, info)
+		}
+	}
+	return objects, nil
+}
+
+func (c *Client) PutObject(ctx context.Context, key, contentType string, body io.Reader) error {
+	if !c.IsConfigured() {
+		return errNotConfigured
+	}
+	_, err := c.s3.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(c.bucket),
+		Key:         aws.String(key),
+		ContentType: aws.String(contentType),
+		Body:        body,
+	})
+	return err
 }

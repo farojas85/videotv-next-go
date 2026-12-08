@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"videotv-backend/internal/auth"
 	"videotv-backend/internal/config"
 	"videotv-backend/internal/r2"
+	"videotv-backend/internal/scanner"
 	"videotv-backend/internal/telemetry"
 )
 
@@ -56,6 +58,8 @@ type API struct {
 	cfg          config.Config
 	r2           *r2.Client
 	telemetry    *telemetry.WorkerPool
+	scanner      *scanner.Service
+	jellyfinSync *scanner.JellyfinSyncer
 	loginLimiter *auth.KeyLimiter
 	pinLimiter   *auth.KeyLimiter
 
@@ -63,16 +67,24 @@ type API struct {
 	cache   map[string]globalCatalogCache
 }
 
-func NewAPI(db *pgxpool.Pool, cfg config.Config, r2Client *r2.Client, tp *telemetry.WorkerPool) *API {
+func NewAPI(db *pgxpool.Pool, cfg config.Config, r2Client *r2.Client, tp *telemetry.WorkerPool, sc *scanner.Service, jfSync *scanner.JellyfinSyncer) *API {
 	return &API{
 		db:           db,
 		cfg:          cfg,
 		r2:           r2Client,
 		telemetry:    tp,
+		scanner:      sc,
+		jellyfinSync: jfSync,
 		loginLimiter: auth.NewKeyLimiter(rate.Every(6*time.Second), 10),
 		pinLimiter:   auth.NewKeyLimiter(rate.Every(12*time.Second), 5),
 		cache:        make(map[string]globalCatalogCache),
 	}
+}
+
+func (a *API) invalidateCatalogCache() {
+	a.cacheMu.Lock()
+	a.cache = make(map[string]globalCatalogCache)
+	a.cacheMu.Unlock()
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -643,15 +655,31 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		profileID, itemID,
 	).Scan(&posSec, &pct)
 
+	fallbackHLS, _ := it.Metadata["DemoHlsUrl"].(string)
+	if fallbackHLS == "" && a.cfg.JellyfinActive && a.cfg.JellyfinURL != "" && a.cfg.JellyfinAPIKey != "" {
+		fallbackHLS = strings.TrimRight(a.cfg.JellyfinURL, "/") + "/Videos/" + itemID + "/master.m3u8?MediaSourceId=" + itemID + "&api_key=" + a.cfg.JellyfinAPIKey
+	}
+	var fallbackHLSVal any = it.Metadata["DemoHlsUrl"]
+	if fallbackHLS != "" {
+		fallbackHLSVal = fallbackHLS
+	}
+
+	streamPayload := map[string]any{
+		"direct_stream_url": directR2URL,
+		"fallback_hls_url":  fallbackHLSVal,
+		"r2_key":            r2Key,
+	}
+	if previewKey, ok := it.Metadata["PreviewKey"].(string); ok && strings.TrimSpace(previewKey) != "" {
+		if previewURL, perr := a.r2.PresignGet(r.Context(), previewKey, 4*time.Hour); perr == nil && previewURL != "" {
+			streamPayload["preview_url"] = previewURL
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "success",
 		"data": map[string]any{
-			"media": it,
-			"stream": map[string]any{
-				"direct_stream_url": directR2URL,
-				"fallback_hls_url":  it.Metadata["DemoHlsUrl"],
-				"r2_key":            r2Key,
-			},
+			"media":  it,
+			"stream": streamPayload,
 			"progress": map[string]any{
 				"position_seconds": posSec,
 				"percentage":       pct,
@@ -706,14 +734,16 @@ func (a *API) UpdateProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Non-blocking goroutine worker pool report to Jellyfin
-	a.telemetry.Enqueue(telemetry.ProgressEvent{
-		ItemID:        body.JellyfinItemID,
-		PositionTicks: ticks,
-		Completed:     completed,
-		IsPaused:      body.IsPaused,
-		PlaySessionID: body.PlaySessionID,
-	})
+	// Non-blocking goroutine worker pool report to Jellyfin (only when Jellyfin is enabled)
+	if a.cfg.JellyfinActive && a.cfg.JellyfinAPIKey != "" && a.telemetry != nil {
+		a.telemetry.Enqueue(telemetry.ProgressEvent{
+			ItemID:        body.JellyfinItemID,
+			PositionTicks: ticks,
+			Completed:     completed,
+			IsPaused:      body.IsPaused,
+			PlaySessionID: body.PlaySessionID,
+		})
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "success",
@@ -799,7 +829,7 @@ func (a *API) PresignedUploadURL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(r.Context(), `SELECT jellyfin_item_id, title, overview, year, rating, genres, type FROM media_catalog ORDER BY synced_at DESC LIMIT 100`)
+	rows, err := a.db.Query(r.Context(), `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, metadata->>'PrimaryImageUrl' FROM media_catalog ORDER BY synced_at DESC LIMIT 100`)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "DB error."})
 		return
@@ -810,7 +840,7 @@ func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var it MediaItem
 		var gRaw []byte
-		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type); err == nil {
+		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.PrimaryImageURL); err == nil {
 			_ = json.Unmarshal(gRaw, &it.Genres)
 			items = append(items, it)
 		}
@@ -825,10 +855,129 @@ func (a *API) DeleteCatalogItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Item not found."})
 		return
 	}
-	a.cacheMu.Lock()
-	a.cache = make(map[string]globalCatalogCache)
-	a.cacheMu.Unlock()
+	a.invalidateCatalogCache()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "Item deleted."})
+}
+
+func (a *API) ScanCatalog(w http.ResponseWriter, r *http.Request) {
+	if a.scanner == nil || !a.scanner.IsStorageConfigured() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "Cloudflare R2 is not configured."})
+		return
+	}
+
+	var body struct {
+		Prefix string `json:"prefix"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "Invalid JSON body."})
+		return
+	}
+
+	summary, err := a.scanner.ScanBucket(r.Context(), strings.TrimSpace(body.Prefix))
+	if err != nil {
+		if errors.Is(err, scanner.ErrStorageNotConfigured) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "Cloudflare R2 is not configured."})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": err.Error()})
+		return
+	}
+
+	a.invalidateCatalogCache()
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (a *API) IndexMediaItem(w http.ResponseWriter, r *http.Request) {
+	if a.scanner == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error", "message": "Media scanner not initialized."})
+		return
+	}
+
+	var body struct {
+		Key          string   `json:"key"`
+		Type         string   `json:"type"`
+		Title        string   `json:"title"`
+		Year         int      `json:"year"`
+		Overview     string   `json:"overview"`
+		Genres       []string `json:"genres"`
+		Season       int      `json:"season"`
+		Episode      int      `json:"episode"`
+		EpisodeTitle string   `json:"episode_title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Key) == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Media key is required."})
+		return
+	}
+
+	res, err := a.scanner.IndexKey(r.Context(), body.Key, &scanner.IndexHints{
+		Type:         body.Type,
+		Title:        body.Title,
+		Year:         body.Year,
+		Overview:     body.Overview,
+		Genres:       body.Genres,
+		Season:       body.Season,
+		Episode:      body.Episode,
+		EpisodeTitle: body.EpisodeTitle,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"status":  "error",
+			"message": err.Error(),
+			"result":  res,
+		})
+		return
+	}
+
+	a.invalidateCatalogCache()
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *API) AdminMediaStatus(w http.ResponseWriter, r *http.Request) {
+	r2Configured := a.r2 != nil && a.r2.IsConfigured()
+	jellyfinConfigured := strings.TrimSpace(a.cfg.JellyfinURL) != "" && strings.TrimSpace(a.cfg.JellyfinAPIKey) != ""
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jellyfin_active":     a.cfg.JellyfinActive,
+		"jellyfin_configured": jellyfinConfigured,
+		"r2_configured":       r2Configured,
+		"tmdb_configured":     strings.TrimSpace(a.cfg.TMDBAPIKey) != "",
+		"omdb_configured":     strings.TrimSpace(a.cfg.OMDBAPIKey) != "",
+	})
+}
+
+func (a *API) SyncJellyfin(w http.ResponseWriter, r *http.Request) {
+	if !a.cfg.JellyfinActive {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"status":  "error",
+			"message": "Jellyfin está desactivado (configura JELLYFIN_ACTIVE=true)",
+		})
+		return
+	}
+	if a.jellyfinSync == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status":  "error",
+			"message": "Jellyfin syncer not initialized.",
+		})
+		return
+	}
+
+	summary, err := a.jellyfinSync.Sync(r.Context())
+	if err != nil {
+		if errors.Is(err, scanner.ErrJellyfinNotConfigured) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"status":  "error",
+				"message": err.Error(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"status":  "error",
+			"message": err.Error(),
+		})
+		return
+	}
+
+	a.invalidateCatalogCache()
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func contains(list []string, target string) bool {

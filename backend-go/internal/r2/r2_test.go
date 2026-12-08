@@ -1,6 +1,10 @@
 package r2
 
-import "testing"
+import (
+	"bytes"
+	"context"
+	"testing"
+)
 
 func TestBuildMediaKey_SanitizationAndAllowlist(t *testing.T) {
 	key, mime, err := BuildMediaKey("show", "Breaking Bad", 2008, 1, 1, "../../evil/Pilot", "pilot.mp4", "")
@@ -23,5 +27,25 @@ func TestKeyFromMediaPath(t *testing.T) {
 	got := KeyFromMediaPath("/media/movies/Inception (2010)/Inception (2010).mp4")
 	if got != "movies/Inception (2010)/Inception (2010).mp4" {
 		t.Fatalf("unexpected key: %s", got)
+	}
+}
+
+func TestClient_IsConfiguredAndUnconfiguredErrors(t *testing.T) {
+	unconfigured := NewClient("", "", "videotv-media", "")
+	if unconfigured.IsConfigured() {
+		t.Fatal("expected unconfigured client to report IsConfigured() == false")
+	}
+
+	if _, err := unconfigured.ListObjects(context.Background(), "movies/"); err == nil {
+		t.Fatal("expected error from ListObjects when client is unconfigured")
+	}
+
+	if err := unconfigured.PutObject(context.Background(), "previews/abc.jpg", "image/jpeg", bytes.NewReader([]byte("jpg"))); err == nil {
+		t.Fatal("expected error from PutObject when client is unconfigured")
+	}
+
+	configured := NewClient("ak", "sk", "videotv-media", "https://example.r2.cloudflarestorage.com")
+	if !configured.IsConfigured() {
+		t.Fatal("expected configured client to report IsConfigured() == true")
 	}
 }
