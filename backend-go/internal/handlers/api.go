@@ -53,12 +53,15 @@ type MediaItem struct {
 }
 
 type globalCatalogCache struct {
-	featured []MediaItem
-	movies   []MediaItem
-	series   []MediaItem
-	adult    []MediaItem
-	genres   []map[string]any
-	expires  time.Time
+	featured    []MediaItem
+	trending    []MediaItem
+	newest      []MediaItem
+	recommended []MediaItem
+	movies      []MediaItem
+	series      []MediaItem
+	adult       []MediaItem
+	genres      []map[string]any
+	expires     time.Time
 }
 
 type API struct {
@@ -136,29 +139,37 @@ func (a *API) RequireAdmin(next http.Handler) http.Handler {
 
 func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 	if !a.loginLimiter.Allow(r.RemoteAddr) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"status": "error", "message": "Too many login attempts."})
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"status": "error", "message": "Demasiados intentos de inicio de sesión. Intenta nuevamente en unos segundos."})
 		return
 	}
 
 	var body struct {
-		Email    string `json:"email"`
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Email == "" || body.Password == "" {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Email and password required."})
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Usuario o contraseña incorrectos"})
 		return
 	}
 
-	var id, name, email, passHash, subStatus string
+	username := NormalizeUsername(body.Username)
+	if username == "" || body.Password == "" || strings.ContainsAny(username, " \t\r\n@") {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Usuario o contraseña incorrectos"})
+		return
+	}
+
+	var id, name, dbUsername, passHash, subStatus string
+	var email *string
 	var isAdmin bool
 	var permsRaw []byte
 	err := a.db.QueryRow(r.Context(),
-		`SELECT id::text, name, email, password, subscription_status, is_admin, catalog_permissions FROM users WHERE LOWER(email) = LOWER($1)`,
-		strings.TrimSpace(body.Email),
-	).Scan(&id, &name, &email, &passHash, &subStatus, &isAdmin, &permsRaw)
+		`SELECT id::text, name, username, email, password, subscription_status, is_admin, catalog_permissions
+		 FROM users WHERE username = $1`,
+		username,
+	).Scan(&id, &name, &dbUsername, &email, &passHash, &subStatus, &isAdmin, &permsRaw)
 
 	if err != nil || !auth.VerifyBcrypt(body.Password, passHash) {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Invalid credentials."})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Usuario o contraseña incorrectos"})
 		return
 	}
 
@@ -167,9 +178,9 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tok, err := auth.SignToken(a.cfg.JWTSecret, id, email, isAdmin, 24*time.Hour)
+	tok, err := auth.SignToken(a.cfg.JWTSecret, id, dbUsername, isAdmin, 24*time.Hour)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Token generation failed."})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo generar la sesión."})
 		return
 	}
 
@@ -181,6 +192,7 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 		"user": map[string]any{
 			"id":                  id,
 			"name":                name,
+			"username":            dbUsername,
 			"email":               email,
 			"subscription_status": subStatus,
 			"is_admin":            isAdmin,
@@ -194,7 +206,7 @@ func (a *API) Me(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
 	access, err := a.loadUserAccess(r.Context(), claims.UserID)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "User not found."})
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Usuario no encontrado."})
 		return
 	}
 	if !access.IsActive() {
@@ -207,6 +219,7 @@ func (a *API) Me(w http.ResponseWriter, r *http.Request) {
 		"user": map[string]any{
 			"id":                  access.ID,
 			"name":                access.Name,
+			"username":            access.Username,
 			"email":               access.Email,
 			"subscription_status": access.SubscriptionStatus,
 			"is_admin":            access.IsAdmin,
@@ -479,6 +492,12 @@ func (a *API) Home(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "success",
 		"is_admin": access.IsAdmin,
+		"user": map[string]any{
+			"id":       access.ID,
+			"name":     access.Name,
+			"username": access.Username,
+			"is_admin": access.IsAdmin,
+		},
 		"profile": map[string]any{
 			"id":      profileID,
 			"name":    profileName,
@@ -488,6 +507,9 @@ func (a *API) Home(w http.ResponseWriter, r *http.Request) {
 		"my_list_ids":         myListIDs,
 		"data": map[string]any{
 			"featured":          global.featured,
+			"trending":          global.trending,
+			"newest":            global.newest,
+			"recommended":       global.recommended,
 			"continue_watching": continueWatching,
 			"my_list":           myList,
 			"movies":            global.movies,
@@ -545,6 +567,7 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL, &mRaw); err == nil {
 				_ = json.Unmarshal(gRaw, &it.Genres)
 				_ = json.Unmarshal(mRaw, &it.Metadata)
+				a.resolveItemImages(ctx, &it)
 				items = append(items, it)
 			}
 		}
@@ -575,6 +598,7 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL, &mRaw); err == nil {
 				_ = json.Unmarshal(gRaw, &it.Genres)
 				_ = json.Unmarshal(mRaw, &it.Metadata)
+				a.resolveItemImages(ctx, &it)
 				items = append(items, it)
 			}
 		}
@@ -590,6 +614,10 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 		return globalCatalogCache{}, err
 	}
 
+	newest, _ := queryStandard("", "synced_at DESC", 240, 16)
+	trending, _ := queryStandard("", "COALESCE((metadata->>'VoteAverage')::float, 0) DESC, year DESC NULLS LAST, synced_at DESC", 240, 16)
+	recommended, _ := queryStandard("", "year DESC NULLS LAST, title ASC", 240, 16)
+
 	adultItems, _ := queryAdult(500, 40)
 	if len(featured) == 0 && len(adultItems) > 0 {
 		limit := len(adultItems)
@@ -601,14 +629,14 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 
 	movies := []MediaItem{}
 	if perms.Movies {
-		movies, _ = queryStandard("type = 'Movie'", "year DESC NULLS LAST, synced_at DESC", 100, 40)
+		movies, _ = queryStandard("type = 'Movie'", "year DESC NULLS LAST, synced_at DESC", 150, 40)
 	}
 	series := []MediaItem{}
 	if perms.Series {
 		series, _ = queryStandard("type = 'Series'", "year DESC NULLS LAST, synced_at DESC", 1000, 40)
 	}
 
-	genresList := []string{"Acción", "Animación", "Comedia", "Drama", "Ciencia Ficción"}
+	genresList := []string{"Acción", "Animación", "Comedia", "Drama", "Ciencia Ficción", "Terror", "Aventura", "Suspenso"}
 	byGenre := []map[string]any{}
 	for _, gname := range genresList {
 		items, _ := queryStandard("genres @> '\""+gname+"\"'::jsonb", "year DESC NULLS LAST, synced_at DESC", 200, 12)
@@ -618,12 +646,15 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 	}
 
 	res := globalCatalogCache{
-		featured: featured,
-		movies:   movies,
-		series:   series,
-		adult:    adultItems,
-		genres:   byGenre,
-		expires:  time.Now().Add(5 * time.Minute),
+		featured:    featured,
+		trending:    trending,
+		newest:      newest,
+		recommended: recommended,
+		movies:      movies,
+		series:      series,
+		adult:       adultItems,
+		genres:      byGenre,
+		expires:     time.Now().Add(5 * time.Minute),
 	}
 	a.cacheMu.Lock()
 	a.cache[key] = res
@@ -1015,6 +1046,7 @@ func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL, &mRaw); err == nil {
 			_ = json.Unmarshal(gRaw, &it.Genres)
 			_ = json.Unmarshal(mRaw, &it.Metadata)
+			a.resolveItemImages(r.Context(), &it)
 			if it.Type == "Series" {
 				info := extractEpisodeInfo(it)
 				it.Season = info.Season
@@ -1047,32 +1079,102 @@ func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
 func (a *API) UpdateCatalogItem(w http.ResponseWriter, r *http.Request) {
 	itemID := chi.URLParam(r, "itemId")
 	var body struct {
-		IsAdult *bool `json:"is_adult"`
+		Title     *string   `json:"title"`
+		Overview  *string   `json:"overview"`
+		Year      *int      `json:"year"`
+		Rating    *string   `json:"rating"`
+		Genres    *[]string `json:"genres"`
+		IsAdult   *bool     `json:"is_adult"`
+		PosterURL *string   `json:"poster_url"`
+		PosterKey *string   `json:"poster_key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.IsAdult == nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El campo is_adult es requerido."})
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "JSON inválido."})
 		return
 	}
 
-	var title string
+	var curTitle string
+	var curOverview, curRating *string
+	var curYear *int
+	var curGenresRaw, curMetaRaw []byte
+	var curIsAdult bool
 	err := a.db.QueryRow(r.Context(),
-		`UPDATE media_catalog SET is_adult = $1, updated_at = NOW() WHERE jellyfin_item_id = $2 RETURNING title`,
-		*body.IsAdult, itemID,
-	).Scan(&title)
+		`SELECT title, overview, year, rating, genres, is_adult, metadata FROM media_catalog WHERE jellyfin_item_id = $1`,
+		itemID,
+	).Scan(&curTitle, &curOverview, &curYear, &curRating, &curGenresRaw, &curIsAdult, &curMetaRaw)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Ítem no encontrado."})
 		return
 	}
 
+	if body.Title != nil && strings.TrimSpace(*body.Title) != "" {
+		curTitle = strings.TrimSpace(*body.Title)
+	}
+	if body.Overview != nil {
+		v := strings.TrimSpace(*body.Overview)
+		curOverview = &v
+	}
+	if body.Year != nil && *body.Year > 0 {
+		y := *body.Year
+		curYear = &y
+	}
+	if body.Rating != nil {
+		v := strings.TrimSpace(*body.Rating)
+		if v == "" {
+			curRating = nil
+		} else {
+			curRating = &v
+		}
+	}
+	if body.Genres != nil {
+		b, _ := json.Marshal(*body.Genres)
+		curGenresRaw = b
+	}
+	if body.IsAdult != nil {
+		curIsAdult = *body.IsAdult
+	}
+
+	meta := map[string]any{}
+	_ = json.Unmarshal(curMetaRaw, &meta)
+	if body.PosterKey != nil && strings.TrimSpace(*body.PosterKey) != "" {
+		pk := strings.TrimPrefix(strings.TrimSpace(*body.PosterKey), "/")
+		meta["PosterKey"] = pk
+		if pub := strings.TrimRight(strings.TrimSpace(a.cfg.R2PublicURL), "/"); pub != "" {
+			meta["PrimaryImageUrl"] = pub + "/" + pk
+			meta["BackdropImageUrl"] = pub + "/" + pk
+		}
+	}
+	if body.PosterURL != nil && strings.TrimSpace(*body.PosterURL) != "" {
+		pu := strings.TrimSpace(*body.PosterURL)
+		meta["PrimaryImageUrl"] = pu
+		meta["BackdropImageUrl"] = pu
+	}
+	updatedMetaRaw, _ := json.Marshal(meta)
+
+	_, err = a.db.Exec(r.Context(),
+		`UPDATE media_catalog
+		 SET title = $1, overview = $2, year = $3, rating = $4, genres = $5::jsonb, is_adult = $6, metadata = $7::jsonb, updated_at = NOW()
+		 WHERE jellyfin_item_id = $8`,
+		curTitle, curOverview, curYear, curRating, string(curGenresRaw), curIsAdult, string(updatedMetaRaw), itemID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo actualizar el ítem."})
+		return
+	}
+
 	a.invalidateCatalogCache()
-	msg := "\"" + title + "\" movido al catálogo estándar."
-	if *body.IsAdult {
-		msg = "\"" + title + "\" movido al catálogo Adultos (+18)."
+	msg := "\"" + curTitle + "\" actualizado correctamente."
+	if body.IsAdult != nil && body.Title == nil && body.Overview == nil && body.Genres == nil {
+		if curIsAdult {
+			msg = "\"" + curTitle + "\" movido al catálogo Adultos (+18)."
+		} else {
+			msg = "\"" + curTitle + "\" movido al catálogo estándar."
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "success",
 		"message":  msg,
-		"is_adult": *body.IsAdult,
+		"is_adult": curIsAdult,
 	})
 }
 
@@ -1122,16 +1224,20 @@ func (a *API) IndexMediaItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Key          string   `json:"key"`
-		Type         string   `json:"type"`
-		IsAdult      *bool    `json:"is_adult"`
-		Title        string   `json:"title"`
-		Year         int      `json:"year"`
-		Overview     string   `json:"overview"`
-		Genres       []string `json:"genres"`
-		Season       int      `json:"season"`
-		Episode      int      `json:"episode"`
-		EpisodeTitle string   `json:"episode_title"`
+		Key             string   `json:"key"`
+		Type            string   `json:"type"`
+		IsAdult         *bool    `json:"is_adult"`
+		Title           string   `json:"title"`
+		Year            int      `json:"year"`
+		Rating          string   `json:"rating"`
+		DurationSeconds int      `json:"duration_seconds"`
+		PosterURL       string   `json:"poster_url"`
+		PosterKey       string   `json:"poster_key"`
+		Overview        string   `json:"overview"`
+		Genres          []string `json:"genres"`
+		Season          int      `json:"season"`
+		Episode         int      `json:"episode"`
+		EpisodeTitle    string   `json:"episode_title"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Key) == "" {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Media key is required."})
@@ -1139,15 +1245,19 @@ func (a *API) IndexMediaItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := a.scanner.IndexKey(r.Context(), body.Key, &scanner.IndexHints{
-		Type:         body.Type,
-		IsAdult:      body.IsAdult,
-		Title:        body.Title,
-		Year:         body.Year,
-		Overview:     body.Overview,
-		Genres:       body.Genres,
-		Season:       body.Season,
-		Episode:      body.Episode,
-		EpisodeTitle: body.EpisodeTitle,
+		Type:            body.Type,
+		IsAdult:         body.IsAdult,
+		Title:           body.Title,
+		Year:            body.Year,
+		Rating:          body.Rating,
+		DurationSeconds: body.DurationSeconds,
+		PosterURL:       body.PosterURL,
+		PosterKey:       body.PosterKey,
+		Overview:        body.Overview,
+		Genres:          body.Genres,
+		Season:          body.Season,
+		Episode:         body.Episode,
+		EpisodeTitle:    body.EpisodeTitle,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{

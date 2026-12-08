@@ -3,7 +3,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name VARCHAR(255) NOT NULL,
-    email VARCHAR(255) UNIQUE NOT NULL,
+    username VARCHAR(64) UNIQUE NOT NULL,
+    email VARCHAR(255) UNIQUE NULL,
     email_verified_at TIMESTAMP NULL,
     password VARCHAR(255) NOT NULL,
     subscription_status VARCHAR(50) NOT NULL DEFAULT 'active',
@@ -14,6 +15,8 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TIMESTAMP NULL DEFAULT NOW(),
     updated_at TIMESTAMP NULL DEFAULT NOW()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_unique ON users (username);
 
 CREATE TABLE IF NOT EXISTS profiles (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -80,15 +83,15 @@ DO $$
 DECLARE
     v_user_id UUID;
 BEGIN
-    SELECT id INTO v_user_id FROM users WHERE email = 'admin@videotv.app';
+    SELECT id INTO v_user_id FROM users WHERE username = 'admin' OR email = 'admin@videotv.app' LIMIT 1;
     IF v_user_id IS NULL THEN
-        INSERT INTO users (id, name, email, password, subscription_status, is_admin, settings, created_at, updated_at)
-        VALUES (gen_random_uuid(), 'Admin VideoTV', 'admin@videotv.app', crypt('admin123456', gen_salt('bf', 12)), 'active', TRUE, '{"theme":"dark"}'::jsonb, NOW(), NOW())
+        INSERT INTO users (id, name, username, email, password, subscription_status, is_admin, settings, created_at, updated_at)
+        VALUES (gen_random_uuid(), 'Admin VideoTV', 'admin', 'admin@videotv.app', crypt('admin123456', gen_salt('bf', 12)), 'active', TRUE, '{"theme":"dark"}'::jsonb, NOW(), NOW())
         RETURNING id INTO v_user_id;
 
         INSERT INTO profiles (id, user_id, name, avatar_url, is_kids, pin, preferences, created_at, updated_at)
         VALUES
-            (gen_random_uuid(), v_user_id, 'Principal', 'https://api.dicebear.com/7.x/bottts/svg?seed=Principal&backgroundColor=e50914', FALSE, NULL, '{"audio_language":"es"}'::jsonb, NOW(), NOW()),
-            (gen_random_uuid(), v_user_id, 'Kids', 'https://api.dicebear.com/7.x/bottts/svg?seed=Kids&backgroundColor=0071eb', TRUE, crypt('1234', gen_salt('bf', 12)), '{"audio_language":"es"}'::jsonb, NOW(), NOW());
+            (gen_random_uuid(), v_user_id, 'Principal', 'https://api.dicebear.com/7.x/bottts/svg?seed=Principal&backgroundColor=0f172a', FALSE, NULL, '{"audio_language":"es"}'::jsonb, NOW(), NOW()),
+            (gen_random_uuid(), v_user_id, 'Kids', 'https://api.dicebear.com/7.x/bottts/svg?seed=Kids&backgroundColor=14b8a6', TRUE, crypt('1234', gen_salt('bf', 12)), '{"audio_language":"es"}'::jsonb, NOW(), NOW());
     END IF;
 END $$;

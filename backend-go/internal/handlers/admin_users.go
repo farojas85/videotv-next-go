@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,6 +17,16 @@ import (
 
 	"videotv-backend/internal/auth"
 )
+
+var usernameRegex = regexp.MustCompile(`^[a-z0-9._-]{3,40}$`)
+
+func NormalizeUsername(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func IsValidUsername(u string) bool {
+	return usernameRegex.MatchString(u)
+}
 
 // CatalogPermissions controls which catalogs a user account may access.
 // Adult (+18) is disabled by default for ALL accounts (including admins) until explicitly enabled.
@@ -70,14 +81,54 @@ func NormalizeCatalogPermissions(in *CatalogPermissionsInput, base CatalogPermis
 	return out
 }
 
-// EnsureSchema idempotently adds columns/indexes needed for adult catalog and user permissions
-// so existing production databases upgrade cleanly on startup.
+// EnsureSchema idempotently adds columns/indexes needed for username-only login,
+// adult catalog, and user permissions so existing production databases upgrade safely on startup.
 func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return nil
 	}
 	stmts := []string{
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS catalog_permissions JSONB NULL`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(64)`,
+		`ALTER TABLE users ALTER COLUMN email DROP NOT NULL`,
+		`UPDATE users
+		 SET username = 'admin'
+		 WHERE (username IS NULL OR TRIM(username) = '')
+		   AND (LOWER(COALESCE(email, '')) = 'admin@videotv.app' OR is_admin = TRUE)
+		   AND NOT EXISTS (SELECT 1 FROM users u2 WHERE u2.username = 'admin')`,
+		`WITH base_names AS (
+		    SELECT
+		        id,
+		        COALESCE(
+		            NULLIF(
+		                REGEXP_REPLACE(
+		                    LOWER(SPLIT_PART(COALESCE(email, name, 'user'), '@', 1)),
+		                    '[^a-z0-9._-]',
+		                    '',
+		                    'g'
+		                ),
+		                ''
+		            ),
+		            'user'
+		        ) AS base_u
+		    FROM users
+		    WHERE username IS NULL OR TRIM(username) = ''
+		),
+		numbered AS (
+		    SELECT id, base_u, ROW_NUMBER() OVER (PARTITION BY base_u ORDER BY id) AS rn
+		    FROM base_names
+		)
+		UPDATE users u
+		SET username = CASE
+		    WHEN n.rn = 1 AND NOT EXISTS (SELECT 1 FROM users ex WHERE ex.username = n.base_u)
+		        THEN n.base_u
+		    ELSE LEFT(n.base_u, 52) || '_' || SUBSTR(REPLACE(u.id::text, '-', ''), 1, 8)
+		END
+		FROM numbered n
+		WHERE u.id = n.id`,
+		`UPDATE users SET username = REGEXP_REPLACE(LOWER(TRIM(username)), '\s+', '', 'g') WHERE username IS NOT NULL`,
+		`ALTER TABLE users ALTER COLUMN username SET NOT NULL`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_unique ON users (username)`,
 		`ALTER TABLE media_catalog ADD COLUMN IF NOT EXISTS is_adult BOOLEAN NOT NULL DEFAULT FALSE`,
 		`CREATE INDEX IF NOT EXISTS idx_media_catalog_is_adult ON media_catalog (is_adult)`,
 		`UPDATE media_catalog
@@ -100,7 +151,8 @@ func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 type userAccess struct {
 	ID                 string
 	Name               string
-	Email              string
+	Username           string
+	Email              *string
 	IsAdmin            bool
 	SubscriptionStatus string
 	Permissions        CatalogPermissions
@@ -114,10 +166,10 @@ func (a *API) loadUserAccess(ctx context.Context, userID string) (userAccess, er
 	var u userAccess
 	var permsRaw []byte
 	err := a.db.QueryRow(ctx,
-		`SELECT id::text, name, email, is_admin, subscription_status, catalog_permissions
+		`SELECT id::text, name, username, email, is_admin, subscription_status, catalog_permissions
 		 FROM users WHERE id = $1`,
 		userID,
-	).Scan(&u.ID, &u.Name, &u.Email, &u.IsAdmin, &u.SubscriptionStatus, &permsRaw)
+	).Scan(&u.ID, &u.Name, &u.Username, &u.Email, &u.IsAdmin, &u.SubscriptionStatus, &permsRaw)
 	if err != nil {
 		return userAccess{}, err
 	}
@@ -151,7 +203,8 @@ func canProfileAccessMedia(perms CatalogPermissions, isKids bool, isAdult bool, 
 type adminUserDTO struct {
 	ID                 string             `json:"id"`
 	Name               string             `json:"name"`
-	Email              string             `json:"email"`
+	Username           string             `json:"username"`
+	Email              *string            `json:"email,omitempty"`
 	IsAdmin            bool               `json:"is_admin"`
 	SubscriptionStatus string             `json:"subscription_status"`
 	CatalogPermissions CatalogPermissions `json:"catalog_permissions"`
@@ -164,13 +217,13 @@ func (a *API) fetchAdminUserByID(ctx context.Context, id string) (*adminUserDTO,
 	var permsRaw []byte
 	var createdAt *time.Time
 	err := a.db.QueryRow(ctx,
-		`SELECT u.id::text, u.name, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
+		`SELECT u.id::text, u.name, u.username, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
 		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id) AS profiles_count,
 		        u.created_at
 		 FROM users u
 		 WHERE u.id = $1`,
 		id,
-	).Scan(&dto.ID, &dto.Name, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw, &dto.ProfilesCount, &createdAt)
+	).Scan(&dto.ID, &dto.Name, &dto.Username, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw, &dto.ProfilesCount, &createdAt)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +240,7 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 
 	rows, err := a.db.Query(r.Context(),
-		`SELECT u.id::text, u.name, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
+		`SELECT u.id::text, u.name, u.username, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
 		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id) AS profiles_count,
 		        u.created_at
 		 FROM users u
@@ -209,7 +262,7 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 		var dto adminUserDTO
 		var permsRaw []byte
 		var createdAt *time.Time
-		if err := rows.Scan(&dto.ID, &dto.Name, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw, &dto.ProfilesCount, &createdAt); err != nil {
+		if err := rows.Scan(&dto.ID, &dto.Name, &dto.Username, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw, &dto.ProfilesCount, &createdAt); err != nil {
 			continue
 		}
 		dto.CatalogPermissions = ParseCatalogPermissions(permsRaw)
@@ -231,9 +284,11 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 			adultEnabledCount++
 		}
 
+		emailMatch := dto.Email != nil && strings.Contains(strings.ToLower(*dto.Email), searchLower)
 		if searchLower == "" ||
 			strings.Contains(strings.ToLower(dto.Name), searchLower) ||
-			strings.Contains(strings.ToLower(dto.Email), searchLower) {
+			strings.Contains(strings.ToLower(dto.Username), searchLower) ||
+			emailMatch {
 			filtered = append(filtered, dto)
 		}
 	}
@@ -255,6 +310,7 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 func (a *API) AdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name               string                   `json:"name"`
+		Username           string                   `json:"username"`
 		Email              string                   `json:"email"`
 		Password           string                   `json:"password"`
 		IsAdmin            bool                     `json:"is_admin"`
@@ -267,18 +323,27 @@ func (a *API) AdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := strings.TrimSpace(body.Name)
-	email := strings.ToLower(strings.TrimSpace(body.Email))
+	username := NormalizeUsername(body.Username)
 	if name == "" || len(name) > 120 {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El nombre es obligatorio (máx. 120 caracteres)."})
 		return
 	}
-	if email == "" || !strings.Contains(email, "@") || len(email) > 255 {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ingresa un correo electrónico válido."})
+	if !IsValidUsername(username) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El nombre de usuario debe tener entre 3 y 40 caracteres (solo letras, números, punto, guion o guion bajo, sin espacios)."})
 		return
 	}
 	if len(body.Password) < 8 {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "La contraseña debe tener al menos 8 caracteres."})
 		return
+	}
+
+	var emailPtr *string
+	if trimmedEmail := strings.ToLower(strings.TrimSpace(body.Email)); trimmedEmail != "" {
+		if !strings.Contains(trimmedEmail, "@") || len(trimmedEmail) > 255 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El correo opcional no es válido."})
+			return
+		}
+		emailPtr = &trimmedEmail
 	}
 
 	subStatus := strings.TrimSpace(body.SubscriptionStatus)
@@ -308,22 +373,22 @@ func (a *API) AdminCreateUser(w http.ResponseWriter, r *http.Request) {
 
 	var newID string
 	err = tx.QueryRow(r.Context(),
-		`INSERT INTO users (id, name, email, password, subscription_status, is_admin, catalog_permissions, settings, created_at, updated_at)
-		 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6::jsonb, '{"theme":"dark","max_concurrent_streams":4}'::jsonb, NOW(), NOW())
+		`INSERT INTO users (id, name, username, email, password, subscription_status, is_admin, catalog_permissions, settings, created_at, updated_at)
+		 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7::jsonb, '{"theme":"dark","max_concurrent_streams":4}'::jsonb, NOW(), NOW())
 		 RETURNING id::text`,
-		name, email, passHash, subStatus, body.IsAdmin, string(permsJSON),
+		name, username, emailPtr, passHash, subStatus, body.IsAdmin, string(permsJSON),
 	).Scan(&newID)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ya existe un usuario registrado con ese correo electrónico."})
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ese nombre de usuario o correo ya está registrado."})
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo crear el usuario."})
 		return
 	}
 
-	avatar := "https://api.dicebear.com/7.x/bottts/svg?seed=" + url.QueryEscape(name) + "&backgroundColor=e50914"
+	avatar := "https://api.dicebear.com/7.x/bottts/svg?seed=" + url.QueryEscape(username) + "&backgroundColor=0f172a"
 	_, err = tx.Exec(r.Context(),
 		`INSERT INTO profiles (id, user_id, name, avatar_url, is_kids, pin, preferences, created_at, updated_at)
 		 VALUES (gen_random_uuid(), $1, 'Principal', $2, FALSE, NULL, '{"audio_language":"es","subtitle_language":"es","autoplay_next_episode":true}'::jsonb, NOW(), NOW())`,
@@ -372,6 +437,7 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		Name               *string                  `json:"name"`
+		Username           *string                  `json:"username"`
 		Email              *string                  `json:"email"`
 		Password           *string                  `json:"password"`
 		IsAdmin            *bool                    `json:"is_admin"`
@@ -387,17 +453,31 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if body.Name != nil {
 		name = strings.TrimSpace(*body.Name)
 	}
-	email := existing.Email
-	if body.Email != nil {
-		email = strings.ToLower(strings.TrimSpace(*body.Email))
+	username := existing.Username
+	if body.Username != nil {
+		username = NormalizeUsername(*body.Username)
 	}
 	if name == "" || len(name) > 120 {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El nombre es obligatorio (máx. 120 caracteres)."})
 		return
 	}
-	if email == "" || !strings.Contains(email, "@") || len(email) > 255 {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ingresa un correo electrónico válido."})
+	if !IsValidUsername(username) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Nombre de usuario inválido (3-40 caracteres, sin espacios)."})
 		return
+	}
+
+	emailPtr := existing.Email
+	if body.Email != nil {
+		trimmed := strings.ToLower(strings.TrimSpace(*body.Email))
+		if trimmed == "" {
+			emailPtr = nil
+		} else {
+			if !strings.Contains(trimmed, "@") || len(trimmed) > 255 {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El correo opcional no es válido."})
+				return
+			}
+			emailPtr = &trimmed
+		}
 	}
 
 	targetIsAdmin := existing.IsAdmin
@@ -449,15 +529,15 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		_, err = a.db.Exec(r.Context(),
 			`UPDATE users
-			 SET name = $1, email = $2, password = $3, is_admin = $4, subscription_status = $5,
-			     catalog_permissions = $6::jsonb, updated_at = NOW()
-			 WHERE id = $7`,
-			name, email, passHash, targetIsAdmin, targetStatus, string(permsJSON), targetID,
+			 SET name = $1, username = $2, email = $3, password = $4, is_admin = $5, subscription_status = $6,
+			     catalog_permissions = $7::jsonb, updated_at = NOW()
+			 WHERE id = $8`,
+			name, username, emailPtr, passHash, targetIsAdmin, targetStatus, string(permsJSON), targetID,
 		)
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ese correo ya está en uso por otro usuario."})
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ese nombre de usuario o correo ya está en uso."})
 				return
 			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo actualizar el usuario."})
@@ -466,15 +546,15 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_, err = a.db.Exec(r.Context(),
 			`UPDATE users
-			 SET name = $1, email = $2, is_admin = $3, subscription_status = $4,
-			     catalog_permissions = $5::jsonb, updated_at = NOW()
-			 WHERE id = $6`,
-			name, email, targetIsAdmin, targetStatus, string(permsJSON), targetID,
+			 SET name = $1, username = $2, email = $3, is_admin = $4, subscription_status = $5,
+			     catalog_permissions = $6::jsonb, updated_at = NOW()
+			 WHERE id = $7`,
+			name, username, emailPtr, targetIsAdmin, targetStatus, string(permsJSON), targetID,
 		)
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ese correo ya está en uso por otro usuario."})
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ese nombre de usuario o correo ya está en uso."})
 				return
 			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo actualizar el usuario."})
@@ -531,6 +611,6 @@ func (a *API) AdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":  "success",
-		"message": "Usuario " + existing.Email + " eliminado correctamente.",
+		"message": "Usuario @" + existing.Username + " eliminado correctamente.",
 	})
 }

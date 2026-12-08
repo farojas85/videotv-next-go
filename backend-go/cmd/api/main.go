@@ -82,6 +82,7 @@ func main() {
 
 			r.Get("/home", api.Home)
 			r.Get("/stream/home", api.Home)
+			r.Get("/media/{itemId}", api.MediaDetail)
 			r.Get("/stream/{itemId}/episodes", api.SeriesEpisodes)
 			r.Get("/stream/{itemId}", api.ShowStream)
 			r.Post("/progress", api.UpdateProgress)
@@ -94,6 +95,7 @@ func main() {
 				r.Patch("/catalog/{itemId}", api.UpdateCatalogItem)
 				r.Delete("/catalog/{itemId}", api.DeleteCatalogItem)
 				r.Post("/presigned-upload-url", api.PresignedUploadURL)
+				r.Post("/presigned-poster-url", api.PresignedPosterURL)
 				r.Post("/scan", api.ScanCatalog)
 				r.Post("/index", api.IndexMediaItem)
 				r.Post("/sync-jellyfin", api.SyncJellyfin)

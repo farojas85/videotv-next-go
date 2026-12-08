@@ -32,6 +32,17 @@ func TestBuildMediaKey_SanitizationAndAllowlist(t *testing.T) {
 	if adultKey != "adult/Midnight Club (2025)/Midnight Club (2025).mp4" {
 		t.Fatalf("unexpected adult key: %s", adultKey)
 	}
+
+	posterKey, posterMime, err := BuildPosterKey("Inception", 2010, "cover.webp")
+	if err != nil {
+		t.Fatalf("unexpected poster error: %v", err)
+	}
+	if posterMime != "image/webp" {
+		t.Fatalf("expected image/webp, got %s", posterMime)
+	}
+	if len(posterKey) == 0 || posterKey[:8] != "posters/" {
+		t.Fatalf("unexpected poster key: %s", posterKey)
+	}
 }
 
 func TestKeyFromMediaPath(t *testing.T) {

@@ -2,6 +2,24 @@ package handlers
 
 import "testing"
 
+func TestUsernameNormalizationAndValidation(t *testing.T) {
+	if got := NormalizeUsername("  Admin "); got != "admin" {
+		t.Fatalf("expected 'admin', got %q", got)
+	}
+	valid := []string{"admin", "cristian.figueroa", "user_01", "tv-host"}
+	for _, u := range valid {
+		if !IsValidUsername(u) {
+			t.Fatalf("expected valid username %q", u)
+		}
+	}
+	invalid := []string{"", "ab", "admin@videotv.app", "has space", "user/name"}
+	for _, u := range invalid {
+		if IsValidUsername(u) {
+			t.Fatalf("expected invalid username %q", u)
+		}
+	}
+}
+
 func TestCatalogPermissionsDefaultsAndParsing(t *testing.T) {
 	def := DefaultCatalogPermissions()
 	if !def.Movies || !def.Series || def.Adult {

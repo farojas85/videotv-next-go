@@ -1,14 +1,16 @@
 # VideoTV — Next.js 16.5 + TypeScript 7 + Go (Goroutines)
 
-Plataforma privada de streaming multimedia estilo Netflix diseñada para máximo rendimiento y mínimo consumo de CPU/RAM en VPS compartidos, con reproducción directa desde **Cloudflare R2** mediante **Presigned GET URLs**.
+Plataforma privada de streaming multimedia con identidad visual propia (*Midnight Indigo + Ámbar/Turquesa*), diseñada para máximo rendimiento y mínimo consumo de CPU/RAM en VPS compartidos, con reproducción directa desde **Cloudflare R2** mediante **Presigned GET URLs**.
 
-## Stack Tecnológico
+## Stack Tecnológico y Funcionalidades
 
 - **Backend (`backend-go/`):** Go 1.27 (`chi/v5`, `pgx/v5`, `errgroup`, `aws-sdk-go-v2`, `golang-jwt/jwt/v5`, `x/time/rate`).
-- **Frontend (`frontend-next/`):** Next.js 16.5 (Turbopack, `output: 'standalone'`), React 19.3, TypeScript 7.0, HLS.js.
-- **Base de datos:** PostgreSQL 16 (`deploy/init.sql` con índice GIN en `media_catalog.genres`).
-- **Almacenamiento / Streaming:** Cloudflare R2 (`Presigned PUT` para subida admin, `ListObjectsV2` para escaneo y `Presigned GET` directo para reproducción).
-- **Metadatos y Previsualizaciones:** Motor de escaneo en Go con cadena en cascada estilo Jellyfin (`TMDB → OMDb → tags embebidos de ffprobe → miniatura ffmpeg`) para completar sinopsis, pósters, backdrops, clasificaciones y géneros, además de duración, resolución y pistas con `ffprobe` / `ffmpeg`.
+- **Frontend (`frontend-next/`):** Next.js 16.5 (Turbopack, `output: 'standalone'`), React 19.3, TypeScript 7.0, HLS.js, `next/font` (*Space Grotesk* + *Plus Jakarta Sans* + *JetBrains Mono*), sistema de componentes reutilizables (`components/ui/`).
+- **Autenticación por Nombre de Usuario:** login exclusivamente con `username` (normalizado en minúsculas, sin espacios ni email) + rate limit + JWT.
+- **Series, Temporadas y Catálogo Adultos (+18):** agrupación automática de episodios por serie, selector de temporadas y capítulos en detalle y reproductor, gestión de usuarios con privilegios de catálogo (`movies`, `series`, `adult` desactivado por defecto para todos) y **Modo Kids** con tema colorido y salida protegida con PIN.
+- **Estudio de Carga Admin (`/admin/upload`):** sidebar colapsable, zona Drag & Drop, cola múltiple a R2 con barra de progreso/velocidad/ETA/cancelar/reintentar, subida de póster con vista previa en vivo de tarjeta y tabla paginada con edición rápida.
+- **Base de datos:** PostgreSQL 16 (`deploy/init.sql` + migración incremental en `deploy/migrations/20261208_add_username_to_users.sql` y auto-migración idempotente al arrancar).
+- **Skills de Navegación Web:** documentadas en [docs/skills.md](docs/skills.md).
 
 ## Despliegue rápido con Docker
 
@@ -68,9 +70,20 @@ docker exec -i videotv-go-postgres psql -U postgres -d videotv < init.sql
 ```
 
 Acceso local: `http://127.0.0.1:8090`
-- **Usuario inicial:** `admin@videotv.app` / `admin123456`
-- **Perfiles:** `Principal` (adulto) y `Kids` (PIN: `1234`)
-- **Panel de carga y escaneo:** `http://127.0.0.1:8090/admin/upload` (al subir un archivo a R2 se indexa automáticamente; también incluye el botón **Escanear catálogo R2** para indexar todo el bucket).
+- **Credenciales iniciales (solo nombre de usuario, sin email):** `admin` / `admin123456`
+- **Perfiles:** `Principal` (adulto) y `Kids` (PIN: `1234`, requerido también para salir del Modo Kids)
+- **Panel Admin (Subida R2 y Catálogo):** `http://127.0.0.1:8090/admin/upload`
+- **Gestión de Usuarios y Permisos (+18):** `http://127.0.0.1:8090/admin/users`
+
+> [!WARNING]
+> **Seguridad en producción:** cambia inmediatamente la contraseña inicial de `admin` desde **Gestión de Usuarios** y reemplaza `JWT_SECRET` y `DB_PASSWORD` por claves aleatorias largas en `deploy/.env`.
+
+### Migración incremental para bases de datos existentes
+Al arrancar, el backend ejecuta `EnsureSchema` automáticamente de forma idempotente (sin destruir datos). Si prefieres aplicar la migración de `username` manualmente en PostgreSQL:
+
+```bash
+psql -U postgres -d videotv -f deploy/migrations/20261208_add_username_to_users.sql
+```
 
 ## Despliegue sin Docker (Bare-Metal)
 
@@ -201,4 +214,10 @@ El repositorio incluye el script `benchmarks/run-benchmark.sh` para instalar her
 - `--no-up`: en modo `docker`, omite `docker compose up -d --build`.
 - `--install-tools`: instala `ab`/`k6` faltantes antes de iniciar el benchmark.
 - `-n, --requests <N>` y `-c, --concurrency <C>`: número total de peticiones y concurrencia para `ab` (por defecto `2000` y `50`).
+
+---
+
+## Crédito del Desarrollador
+
+**Desarrollado por Cristian Figueroa** · Contacto: [933552905](tel:+51933552905) · [WhatsApp](https://wa.me/51933552905)
 

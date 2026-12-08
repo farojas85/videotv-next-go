@@ -1,9 +1,12 @@
 'use client';
 
-import { useState, useEffect, useCallback, FormEvent } from 'react';
-import Link from 'next/link';
-import { apiFetch } from '@/lib/api';
+import { useState, useEffect, useCallback, useRef, DragEvent, FormEvent } from 'react';
+import Image from 'next/image';
+import { useRouter } from 'next/navigation';
+import { ApiError, apiFetch, buildLoginRedirectUrl, uploadFileWithProgress } from '@/lib/api';
 import type { AdminCatalogResponse, AdminSeriesResponse, AdminSeriesSummary, MediaItem } from '@/lib/types';
+import { AdminShell } from '@/components/admin/AdminShell';
+import { Badge, Button, Card, Field, Input, Modal, Select, TableSkeleton, Textarea, useToast } from '@/components/ui';
 
 interface AdminMediaStatus {
   jellyfin_active: boolean;
@@ -11,13 +14,6 @@ interface AdminMediaStatus {
   r2_configured: boolean;
   tmdb_configured: boolean;
   omdb_configured: boolean;
-}
-
-interface JellyfinSyncSummary {
-  total: number;
-  synced: number;
-  failed: number;
-  errors?: string[];
 }
 
 interface ScanItemResult {
@@ -30,7 +26,6 @@ interface ScanItemResult {
   tmdb_matched: boolean;
   probe_ok: boolean;
   preview_generated: boolean;
-  metadata_sources?: string[];
   warnings?: string[];
   error?: string;
 }
@@ -42,56 +37,129 @@ interface ScanSummary {
   items: ScanItemResult[];
 }
 
+interface QueueFileItem {
+  id: string;
+  file: File;
+  status: 'queued' | 'uploading' | 'indexing' | 'done' | 'error' | 'cancelled';
+  percent: number;
+  speedBps: number;
+  etaSec: number;
+  targetPath?: string;
+  error?: string;
+}
+
+const ALLOWED_VIDEO_EXTS = new Set(['mp4', 'mkv', 'webm', 'mov', 'avi', 'srt', 'vtt']);
+const ALLOWED_POSTER_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp']);
+const MAX_VIDEO_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB
+const PRESET_GENRES = ['Acción', 'Animación', 'Aventura', 'Ciencia Ficción', 'Comedia', 'Drama', 'Suspenso', 'Terror'];
+const PAGE_SIZE = 10;
+
+function formatBytes(b: number): string {
+  if (!b || b <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let val = b;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx >= 2 ? 1 : 0)} ${units[idx]}`;
+}
+
+function formatEta(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '--';
+  if (sec < 60) return `${Math.ceil(sec)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.ceil(sec % 60);
+  return `${m}m ${s}s`;
+}
+
 export default function AdminUploadPage() {
+  const router = useRouter();
+  const toast = useToast();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const posterInputRef = useRef<HTMLInputElement | null>(null);
+  const xhrMapRef = useRef<Map<string, XMLHttpRequest>>(new Map());
+
+  // Metadata form state
+  const [type, setType] = useState<'movie' | 'show' | 'adult'>('movie');
   const [title, setTitle] = useState('');
   const [year, setYear] = useState(2026);
-  const [type, setType] = useState<'movie' | 'show' | 'adult'>('movie');
+  const [durationMin, setDurationMin] = useState('');
+  const [rating, setRating] = useState('PG-13');
   const [overview, setOverview] = useState('');
-  const [genresInput, setGenresInput] = useState('');
+  const [genres, setGenres] = useState<string[]>(['Acción']);
+  const [genreDraft, setGenreDraft] = useState('');
   const [season, setSeason] = useState(1);
   const [episode, setEpisode] = useState(1);
   const [episodeTitle, setEpisodeTitle] = useState('');
-  const [file, setFile] = useState<File | null>(null);
-  const [status, setStatus] = useState('');
-  const [uploading, setUploading] = useState(false);
-  const [indexResult, setIndexResult] = useState<ScanItemResult | null>(null);
 
+  // Poster upload state
+  const [posterFile, setPosterFile] = useState<File | null>(null);
+  const [posterPreview, setPosterPreview] = useState<string>('');
+
+  // Drag & drop queue state
+  const [dropState, setDropState] = useState<'idle' | 'dragging' | 'error' | 'success'>('idle');
+  const [dropMessage, setDropMessage] = useState('');
+  const [queue, setQueue] = useState<QueueFileItem[]>([]);
+  const [processingQueue, setProcessingQueue] = useState(false);
+
+  // R2 scan & status
+  const [mediaStatus, setMediaStatus] = useState<AdminMediaStatus | null>(null);
   const [scanPrefix, setScanPrefix] = useState('');
   const [scanning, setScanning] = useState(false);
-  const [scanError, setScanError] = useState('');
   const [scanSummary, setScanSummary] = useState<ScanSummary | null>(null);
 
-  const [mediaStatus, setMediaStatus] = useState<AdminMediaStatus | null>(null);
-  const [syncingJellyfin, setSyncingJellyfin] = useState(false);
-  const [jellyfinError, setJellyfinError] = useState('');
-  const [jellyfinSummary, setJellyfinSummary] = useState<JellyfinSyncSummary | null>(null);
-
+  // Catalog table state
+  const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [catalogItems, setCatalogItems] = useState<MediaItem[]>([]);
   const [catalogCounts, setCatalogCounts] = useState({ movies: 0, series: 0, adult: 0, total: 0 });
   const [catalogFilter, setCatalogFilter] = useState<'all' | 'movies' | 'series' | 'adult'>('all');
   const [catalogSearch, setCatalogSearch] = useState('');
-  const [catalogBusyId, setCatalogBusyId] = useState<string | null>(null);
-  const [catalogMessage, setCatalogMessage] = useState('');
+  const [page, setPage] = useState(1);
   const [availableSeries, setAvailableSeries] = useState<AdminSeriesSummary[]>([]);
   const [seriesMode, setSeriesMode] = useState<'existing' | 'new'>('new');
   const [selectedSeriesFolder, setSelectedSeriesFolder] = useState('');
 
+  // Quick edit & delete confirmation modals
+  const [editingItem, setEditingItem] = useState<MediaItem | null>(null);
+  const [editForm, setEditForm] = useState({ title: '', year: 2026, rating: '', overview: '', genresText: '', is_adult: false });
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<MediaItem | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
   const loadCatalog = useCallback(async () => {
+    setLoadingCatalog(true);
     try {
-      const [catRes, serRes] = await Promise.all([
+      const [catRes, serRes, statusRes] = await Promise.all([
         apiFetch<AdminCatalogResponse>('/api/admin/media/catalog'),
         apiFetch<AdminSeriesResponse>('/api/admin/media/series').catch(() => ({ status: 'ok', data: [] })),
+        apiFetch<AdminMediaStatus>('/api/admin/media/status').catch(() => null),
       ]);
       setCatalogItems(catRes.data ?? []);
-      if (catRes.counts) {
-        setCatalogCounts(catRes.counts);
+      if (catRes.counts) setCatalogCounts(catRes.counts);
+      setAvailableSeries(serRes.data ?? []);
+      if (statusRes) setMediaStatus(statusRes);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        router.replace(buildLoginRedirectUrl('/admin/upload'));
+        return;
       }
-      const seriesList = serRes.data ?? [];
-      setAvailableSeries(seriesList);
-    } catch {
-      // Non-fatal
+      toast.error(err instanceof Error ? err.message : 'No se pudo cargar el catálogo admin.');
+    } finally {
+      setLoadingCatalog(false);
     }
-  }, []);
+  }, [router, toast]);
+
+  useEffect(() => {
+    loadCatalog();
+  }, [loadCatalog]);
+
+  useEffect(() => {
+    return () => {
+      if (posterPreview) URL.revokeObjectURL(posterPreview);
+    };
+  }, [posterPreview]);
 
   function onSelectExistingSeries(folderName: string) {
     setSelectedSeriesFolder(folderName);
@@ -103,85 +171,252 @@ export default function AdminUploadPage() {
     setEpisode(found.next_episode || 1);
   }
 
-  useEffect(() => {
-    let cancelled = false;
-    apiFetch<AdminMediaStatus>('/api/admin/media/status')
-      .then((res) => {
-        if (!cancelled) setMediaStatus(res);
-      })
-      .catch(() => {});
-    loadCatalog();
-    return () => {
-      cancelled = true;
-    };
-  }, [loadCatalog]);
+  function addGenreChip(raw: string) {
+    const clean = raw.trim();
+    if (!clean) return;
+    setGenres((prev) => (prev.some((g) => g.toLowerCase() === clean.toLowerCase()) ? prev : [...prev, clean]));
+    setGenreDraft('');
+  }
 
-  async function onSubmit(e: FormEvent) {
-    e.preventDefault();
+  function removeGenreChip(target: string) {
+    setGenres((prev) => prev.filter((g) => g !== target));
+  }
+
+  function handlePosterSelect(file: File | null) {
     if (!file) return;
-    setUploading(true);
-    setIndexResult(null);
-    setStatus('Generando Presigned PUT URL...');
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (!ALLOWED_POSTER_EXTS.has(ext)) {
+      toast.error('Formato de póster no válido. Usa JPG, PNG o WebP.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error('La imagen de portada no debe superar 10 MB.');
+      return;
+    }
+    if (posterPreview) URL.revokeObjectURL(posterPreview);
+    setPosterFile(file);
+    setPosterPreview(URL.createObjectURL(file));
+  }
+
+  function enqueueFiles(fileList: FileList | File[]) {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const valid: QueueFileItem[] = [];
+    const rejected: string[] = [];
+
+    for (const file of incoming) {
+      const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      if (!ALLOWED_VIDEO_EXTS.has(ext)) {
+        rejected.push(`${file.name} (extensión no permitida)`);
+        continue;
+      }
+      if (file.size > MAX_VIDEO_BYTES) {
+        rejected.push(`${file.name} (supera 20 GB)`);
+        continue;
+      }
+      valid.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        status: 'queued',
+        percent: 0,
+        speedBps: 0,
+        etaSec: 0,
+      });
+    }
+
+    if (rejected.length > 0) {
+      setDropState('error');
+      setDropMessage(`Rechazados: ${rejected.join(', ')}`);
+      toast.error(`Algunos archivos no son válidos: ${rejected[0]}`);
+    } else {
+      setDropState('success');
+      setDropMessage(`${valid.length} archivo(s) añadidos a la cola.`);
+    }
+
+    if (valid.length > 0) {
+      if (!title.trim()) {
+        const guess = valid[0].file.name.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim();
+        setTitle(guess);
+      }
+      setQueue((prev) => [...prev, ...valid]);
+    }
+  }
+
+  function onDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setDropState('idle');
+    enqueueFiles(e.dataTransfer.files);
+  }
+
+  function updateQueueItem(id: string, patch: Partial<QueueFileItem>) {
+    setQueue((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+  }
+
+  function cancelQueueItem(id: string) {
+    const xhr = xhrMapRef.current.get(id);
+    if (xhr) {
+      xhr.abort();
+      xhrMapRef.current.delete(id);
+    }
+    updateQueueItem(id, { status: 'cancelled', error: 'Subida cancelada' });
+  }
+
+  function removeQueueItem(id: string) {
+    cancelQueueItem(id);
+    setQueue((prev) => prev.filter((it) => it.id !== id));
+  }
+
+  async function uploadPosterIfSelected(): Promise<{ posterKey: string; posterUrl: string }> {
+    if (!posterFile) return { posterKey: '', posterUrl: '' };
+    const presign = await apiFetch<{
+      target_path: string;
+      poster_url: string;
+      upload_url: string;
+      headers: Record<string, string>;
+    }>('/api/admin/media/presigned-poster-url', {
+      method: 'POST',
+      body: JSON.stringify({ title: title.trim() || 'poster', year, filename: posterFile.name }),
+    });
+    const putRes = await fetch(presign.upload_url, {
+      method: 'PUT',
+      headers: presign.headers,
+      body: posterFile,
+    });
+    if (!putRes.ok) {
+      throw new Error(`No se pudo subir el póster a R2 (HTTP ${putRes.status})`);
+    }
+    return { posterKey: presign.target_path, posterUrl: presign.poster_url || '' };
+  }
+
+  async function processSingleItem(
+    item: QueueFileItem,
+    epNumber: number,
+    posterMeta: { posterKey: string; posterUrl: string }
+  ) {
+    const baseTitle = title.trim() || item.file.name.replace(/\.[^.]+$/, '');
+    updateQueueItem(item.id, { status: 'uploading', percent: 0, error: undefined });
+
     try {
-      const presign = await apiFetch<{ target_path: string; upload_url: string; headers: Record<string, string> }>(
-        '/api/admin/media/presigned-upload-url',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            type,
-            title,
-            year,
-            filename: file.name,
-            season,
-            episode,
-            episode_title: episodeTitle,
-          }),
+      const presign = await apiFetch<{
+        target_path: string;
+        upload_url: string;
+        headers: Record<string, string>;
+      }>('/api/admin/media/presigned-upload-url', {
+        method: 'POST',
+        body: JSON.stringify({
+          type,
+          title: baseTitle,
+          year,
+          filename: item.file.name,
+          season: type === 'show' ? season : 0,
+          episode: type === 'show' ? epNumber : 0,
+          episode_title: type === 'show' ? episodeTitle : '',
+        }),
+      });
+
+      updateQueueItem(item.id, { targetPath: presign.target_path });
+
+      await uploadFileWithProgress(
+        presign.upload_url,
+        item.file,
+        presign.headers,
+        (prog) => {
+          updateQueueItem(item.id, {
+            percent: prog.percent,
+            speedBps: prog.bytesPerSecond,
+            etaSec: prog.etaSeconds,
+          });
+        },
+        (xhr) => {
+          xhrMapRef.current.set(item.id, xhr);
         }
       );
+      xhrMapRef.current.delete(item.id);
 
-      setStatus(`URL generada para ${presign.target_path}. Subiendo a R2...`);
-      const uploadRes = await fetch(presign.upload_url, {
-        method: 'PUT',
-        headers: presign.headers,
-        body: file,
-      });
-      if (!uploadRes.ok) {
-        throw new Error(`Error al subir a R2 (HTTP ${uploadRes.status})`);
-      }
+      updateQueueItem(item.id, { status: 'indexing', percent: 100 });
 
-      setStatus(`Subida completada en R2: ${presign.target_path}. Indexando metadatos...`);
-      const parsedGenres = genresInput
-        .split(',')
-        .map((g) => g.trim())
-        .filter(Boolean);
-      const indexed = await apiFetch<ScanItemResult>('/api/admin/media/index', {
+      const durSecs = Number(durationMin) > 0 ? Math.round(Number(durationMin) * 60) : 0;
+      await apiFetch('/api/admin/media/index', {
         method: 'POST',
         body: JSON.stringify({
           key: presign.target_path,
           type,
           is_adult: type === 'adult',
-          title,
+          title: baseTitle,
           year,
+          rating: type === 'adult' ? '+18' : rating.trim(),
+          duration_seconds: durSecs,
+          poster_key: posterMeta.posterKey || undefined,
+          poster_url: posterMeta.posterUrl || undefined,
           overview: overview.trim() || undefined,
-          genres: parsedGenres.length > 0 ? parsedGenres : undefined,
+          genres: genres.length > 0 ? genres : undefined,
           season: type === 'show' ? season : 0,
-          episode: type === 'show' ? episode : 0,
+          episode: type === 'show' ? epNumber : 0,
           episode_title: type === 'show' ? episodeTitle : '',
         }),
       });
-      setIndexResult(indexed);
-      setStatus(`Subida e indexación completadas: ${indexed.title} (${indexed.item_id})`);
+
+      updateQueueItem(item.id, { status: 'done', percent: 100 });
+      toast.success(`Subido e indexado: ${item.file.name}`);
+    } catch (err) {
+      xhrMapRef.current.delete(item.id);
+      const msg = err instanceof Error ? err.message : 'Error al subir archivo';
+      const isCancelled = msg.toLowerCase().includes('cancelada');
+      updateQueueItem(item.id, { status: isCancelled ? 'cancelled' : 'error', error: msg });
+      if (!isCancelled) toast.error(`${item.file.name}: ${msg}`);
+    }
+  }
+
+  async function startUploadQueue(e?: FormEvent) {
+    if (e) e.preventDefault();
+    const pending = queue.filter((q) => q.status === 'queued' || q.status === 'error' || q.status === 'cancelled');
+    if (pending.length === 0) {
+      toast.info('Arrastra o selecciona al menos un archivo de video para subir.');
+      return;
+    }
+    if (!title.trim()) {
+      toast.error('Ingresa el título antes de iniciar la subida.');
+      return;
+    }
+
+    setProcessingQueue(true);
+    try {
+      let posterMeta = { posterKey: '', posterUrl: '' };
+      if (posterFile) {
+        toast.info('Subiendo póster de portada a R2...');
+        posterMeta = await uploadPosterIfSelected();
+      }
+
+      let currentEp = episode;
+      for (const item of pending) {
+        await processSingleItem(item, currentEp, posterMeta);
+        if (type === 'show') {
+          currentEp++;
+        }
+      }
+      if (type === 'show') setEpisode(currentEp);
       await loadCatalog();
     } catch (err) {
-      setStatus(err instanceof Error ? err.message : 'Error al subir');
+      toast.error(err instanceof Error ? err.message : 'Error en la cola de subida');
     } finally {
-      setUploading(false);
+      setProcessingQueue(false);
+    }
+  }
+
+  async function retrySingleItem(item: QueueFileItem) {
+    setProcessingQueue(true);
+    try {
+      const posterMeta = posterFile ? await uploadPosterIfSelected() : { posterKey: '', posterUrl: '' };
+      await processSingleItem(item, episode, posterMeta);
+      await loadCatalog();
+    } finally {
+      setProcessingQueue(false);
     }
   }
 
   async function onScanCatalog() {
     setScanning(true);
-    setScanError('');
     setScanSummary(null);
     try {
       const summary = await apiFetch<ScanSummary>('/api/admin/media/scan', {
@@ -189,62 +424,69 @@ export default function AdminUploadPage() {
         body: JSON.stringify({ prefix: scanPrefix.trim() }),
       });
       setScanSummary(summary);
+      toast.success(`Escaneo R2 completado: ${summary.indexed} indexados`);
       await loadCatalog();
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : 'Error al escanear catálogo R2');
+      toast.error(err instanceof Error ? err.message : 'Error al escanear R2');
     } finally {
       setScanning(false);
     }
   }
 
-  async function onSyncJellyfin() {
-    setSyncingJellyfin(true);
-    setJellyfinError('');
-    setJellyfinSummary(null);
-    try {
-      const summary = await apiFetch<JellyfinSyncSummary>('/api/admin/media/sync-jellyfin', {
-        method: 'POST',
-      });
-      setJellyfinSummary(summary);
-      await loadCatalog();
-    } catch (err) {
-      setJellyfinError(err instanceof Error ? err.message : 'Error al sincronizar catálogo desde Jellyfin');
-    } finally {
-      setSyncingJellyfin(false);
-    }
+  function openQuickEdit(item: MediaItem) {
+    setEditingItem(item);
+    setEditForm({
+      title: item.title,
+      year: item.year || 2026,
+      rating: item.rating || '',
+      overview: item.overview || '',
+      genresText: (item.genres || []).join(', '),
+      is_adult: Boolean(item.is_adult),
+    });
   }
 
-  async function onToggleAdult(item: MediaItem) {
-    setCatalogBusyId(item.jellyfin_item_id);
-    setCatalogMessage('');
+  async function saveQuickEdit(e: FormEvent) {
+    e.preventDefault();
+    if (!editingItem) return;
+    setSavingEdit(true);
     try {
-      const res = await apiFetch<{ message?: string }>(`/api/admin/media/catalog/${item.jellyfin_item_id}`, {
+      const parsedGenres = editForm.genresText
+        .split(',')
+        .map((g) => g.trim())
+        .filter(Boolean);
+      const res = await apiFetch<{ message?: string }>(`/api/admin/media/catalog/${editingItem.jellyfin_item_id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ is_adult: !item.is_adult }),
+        body: JSON.stringify({
+          title: editForm.title.trim(),
+          year: Number(editForm.year) || 2026,
+          rating: editForm.rating.trim(),
+          overview: editForm.overview.trim(),
+          genres: parsedGenres,
+          is_adult: editForm.is_adult,
+        }),
       });
-      if (res.message) setCatalogMessage(res.message);
+      toast.success(res.message || 'Catálogo actualizado');
+      setEditingItem(null);
       await loadCatalog();
     } catch (err) {
-      setCatalogMessage(err instanceof Error ? err.message : 'Error al actualizar categoría');
+      toast.error(err instanceof Error ? err.message : 'Error al guardar cambios');
     } finally {
-      setCatalogBusyId(null);
+      setSavingEdit(false);
     }
   }
 
-  async function onDeleteItem(item: MediaItem) {
-    if (!confirm(`¿Eliminar "${item.title}" del catálogo de la base de datos? (El archivo en R2 no se borra)`)) {
-      return;
-    }
-    setCatalogBusyId(item.jellyfin_item_id);
-    setCatalogMessage('');
+  async function confirmDeleteItem() {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
-      await apiFetch(`/api/admin/media/catalog/${item.jellyfin_item_id}`, { method: 'DELETE' });
-      setCatalogMessage(`"${item.title}" eliminado del catálogo.`);
+      await apiFetch(`/api/admin/media/catalog/${deleteTarget.jellyfin_item_id}`, { method: 'DELETE' });
+      toast.success(`"${deleteTarget.title}" eliminado del catálogo`);
+      setDeleteTarget(null);
       await loadCatalog();
     } catch (err) {
-      setCatalogMessage(err instanceof Error ? err.message : 'Error al eliminar');
+      toast.error(err instanceof Error ? err.message : 'Error al eliminar');
     } finally {
-      setCatalogBusyId(null);
+      setDeleting(false);
     }
   }
 
@@ -253,371 +495,669 @@ export default function AdminUploadPage() {
     if (catalogFilter === 'movies' && (item.is_adult || item.type !== 'Movie')) return false;
     if (catalogFilter === 'series' && (item.is_adult || item.type !== 'Series')) return false;
     const q = catalogSearch.trim().toLowerCase();
-    if (q && !item.title.toLowerCase().includes(q)) return false;
+    if (q && !item.title.toLowerCase().includes(q) && !(item.episode_title || '').toLowerCase().includes(q)) return false;
     return true;
   });
 
-  const badgeStyle = (active: boolean) => ({
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '0.35rem',
-    padding: '0.2rem 0.6rem',
-    borderRadius: 999,
-    fontSize: '0.78rem',
-    fontWeight: 600,
-    background: active ? 'rgba(46, 204, 113, 0.16)' : 'rgba(255, 255, 255, 0.07)',
-    color: active ? '#6ee7a8' : '#aaa',
-    border: `1px solid ${active ? 'rgba(46, 204, 113, 0.4)' : 'rgba(255, 255, 255, 0.12)'}`,
-  });
+  const totalPages = Math.max(1, Math.ceil(filteredCatalog.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const paginatedCatalog = filteredCatalog.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
 
   return (
-    <main style={{ maxWidth: 880, margin: '0 auto', padding: '2rem', display: 'grid', gap: '1.5rem' }}>
-      <div style={{ display: 'grid', gap: '0.65rem' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
-          <Link href="/browse" className="btn-secondary">← Volver al catálogo</Link>
-          <Link href="/admin/users" className="btn-primary">Gestión de Usuarios</Link>
-        </div>
-        <h1 style={{ margin: 0 }}>Subida directa a Cloudflare R2</h1>
-        {mediaStatus && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
-            <span style={badgeStyle(mediaStatus.r2_configured)}>
-              R2: {mediaStatus.r2_configured ? 'Configurado' : 'Sin configurar'}
-            </span>
-            <span style={badgeStyle(mediaStatus.tmdb_configured)}>
-              TMDB: {mediaStatus.tmdb_configured ? 'Configurado' : 'Sin configurar'}
-            </span>
-            <span style={badgeStyle(mediaStatus.omdb_configured)}>
-              OMDb: {mediaStatus.omdb_configured ? 'Configurado' : 'Sin configurar'}
-            </span>
-            <span style={badgeStyle(mediaStatus.jellyfin_active)}>
-              Jellyfin: {mediaStatus.jellyfin_active ? 'Activo' : 'Desactivado'}
-            </span>
+    <AdminShell
+      breadcrumb="Subida & Catálogo R2"
+      title="Estudio de Carga y Catálogo"
+      subtitle="Sube múltiples videos directamente a Cloudflare R2 con progreso en vivo, gestiona portadas y edita tu biblioteca."
+      actions={
+        mediaStatus && (
+          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+            <Badge tone={mediaStatus.r2_configured ? 'teal' : 'rose'}>R2 {mediaStatus.r2_configured ? 'OK' : 'Off'}</Badge>
+            <Badge tone={mediaStatus.tmdb_configured ? 'teal' : 'slate'}>TMDB {mediaStatus.tmdb_configured ? 'OK' : 'Off'}</Badge>
           </div>
-        )}
-      </div>
+        )
+      }
+    >
+      {/* Dashboard Metrics */}
+      <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '0.9rem' }}>
+        <Card style={{ display: 'grid', gap: '0.25rem' }}>
+          <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Total indexado</span>
+          <strong className="font-display" style={{ fontSize: '1.9rem' }}>{catalogCounts.total}</strong>
+        </Card>
+        <Card style={{ display: 'grid', gap: '0.25rem' }}>
+          <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Películas</span>
+          <strong className="font-display" style={{ fontSize: '1.9rem', color: 'var(--vtv-amber-bright)' }}>{catalogCounts.movies}</strong>
+        </Card>
+        <Card style={{ display: 'grid', gap: '0.25rem' }}>
+          <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Episodios de Series</span>
+          <strong className="font-display" style={{ fontSize: '1.9rem', color: 'var(--vtv-teal-bright)' }}>{catalogCounts.series}</strong>
+        </Card>
+        <Card style={{ display: 'grid', gap: '0.25rem' }}>
+          <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Catálogo Adultos (+18)</span>
+          <strong className="font-display" style={{ fontSize: '1.9rem', color: '#fda4af' }}>{catalogCounts.adult}</strong>
+        </Card>
+      </section>
 
-      <form onSubmit={onSubmit} className="card" style={{ display: 'grid', gap: '0.85rem' }}>
-        <select
-          className="input"
-          value={type}
-          onChange={(e) => {
-            const next = e.target.value as 'movie' | 'show' | 'adult';
-            setType(next);
-            if (next === 'show' && availableSeries.length > 0 && seriesMode === 'existing' && !selectedSeriesFolder) {
-              onSelectExistingSeries(availableSeries[0].folder_name);
-            }
-          }}
-        >
-          <option value="movie">Película (movies/)</option>
-          <option value="show">Serie (shows/)</option>
-          <option value="adult">Adultos +18 (adult/)</option>
-        </select>
+      {/* Two-column Upload Studio */}
+      <form
+        onSubmit={startUploadQueue}
+        style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))', gap: '1.25rem', alignItems: 'start' }}
+      >
+        {/* Left: Drag & Drop + Queue + Live Card Preview */}
+        <div style={{ display: 'grid', gap: '1.25rem' }}>
+          <Card style={{ display: 'grid', gap: '1rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 style={{ margin: 0, fontSize: '1.12rem' }}>1. Archivos de video (Presigned PUT)</h2>
+              <Badge tone="teal">Subida directa R2</Badge>
+            </div>
 
-        {type === 'show' && (
-          <div style={{ display: 'grid', gap: '0.55rem', padding: '0.75rem', borderRadius: 8, background: 'rgba(255,255,255,0.03)', border: '1px solid #333' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '0.85rem', color: '#ccc', fontWeight: 600 }}>
-                {seriesMode === 'existing' ? `Serie existente (${availableSeries.length})` : 'Nueva serie'}
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => fileInputRef.current?.click()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDropState('dragging');
+              }}
+              onDragLeave={() => setDropState('idle')}
+              onDrop={onDrop}
+              style={{
+                border:
+                  dropState === 'dragging'
+                    ? '2px dashed var(--vtv-teal-bright)'
+                    : dropState === 'error'
+                      ? '2px dashed var(--vtv-rose)'
+                      : dropState === 'success'
+                        ? '2px dashed var(--vtv-amber-bright)'
+                        : '2px dashed var(--vtv-border-strong)',
+                background:
+                  dropState === 'dragging'
+                    ? 'var(--vtv-teal-dim)'
+                    : 'rgba(7, 11, 20, 0.55)',
+                borderRadius: 14,
+                padding: '2.2rem 1.25rem',
+                textAlign: 'center',
+                cursor: 'pointer',
+                display: 'grid',
+                gap: '0.55rem',
+                transition: 'all 0.2s ease',
+              }}
+            >
+              <div style={{ fontSize: '2rem' }} aria-hidden="true">
+                {dropState === 'dragging' ? '⬇' : '☁'}
+              </div>
+              <strong style={{ fontSize: '1rem' }}>
+                {dropState === 'dragging'
+                  ? 'Suelta tus archivos aquí'
+                  : 'Arrastra y suelta videos aquí o haz clic para explorar'}
+              </strong>
+              <span style={{ fontSize: '0.82rem', color: 'var(--vtv-text-muted)' }}>
+                Soporta carga múltiple en cola · MP4, MKV, WebM, MOV, AVI, SRT, VTT (máx. 20 GB c/u)
               </span>
-              <div style={{ display: 'flex', gap: '0.4rem' }}>
-                {availableSeries.length > 0 && (
-                  <button
+              {dropMessage && (
+                <span style={{ fontSize: '0.82rem', color: dropState === 'error' ? '#fda4af' : 'var(--vtv-teal-bright)' }}>
+                  {dropMessage}
+                </span>
+              )}
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept=".mp4,.mkv,.webm,.mov,.avi,.srt,.vtt"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  if (e.target.files) enqueueFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+            </div>
+
+            {queue.length > 0 && (
+              <div style={{ display: 'grid', gap: '0.65rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: '0.88rem' }}>Cola de subida ({queue.length})</strong>
+                  <Button
                     type="button"
-                    className={seriesMode === 'existing' ? 'btn-primary' : 'btn-secondary'}
-                    style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
-                    onClick={() => {
-                      setSeriesMode('existing');
-                      if (availableSeries[0]) onSelectExistingSeries(selectedSeriesFolder || availableSeries[0].folder_name);
+                    variant="ghost"
+                    size="sm"
+                    disabled={processingQueue}
+                    onClick={() => setQueue([])}
+                  >
+                    Limpiar cola
+                  </Button>
+                </div>
+
+                {queue.map((q) => (
+                  <div
+                    key={q.id}
+                    style={{
+                      padding: '0.8rem',
+                      borderRadius: 10,
+                      background: 'rgba(7, 11, 20, 0.72)',
+                      border: '1px solid var(--vtv-border)',
+                      display: 'grid',
+                      gap: '0.45rem',
                     }}
                   >
-                    Usar serie existente
-                  </button>
-                )}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, fontSize: '0.88rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {q.file.name}
+                        </div>
+                        <div style={{ fontSize: '0.76rem', color: 'var(--vtv-text-muted)' }}>
+                          {formatBytes(q.file.size)}
+                          {q.status === 'uploading' && (
+                            <>
+                              {' '}· {formatBytes(q.speedBps)}/s · Restante: {formatEta(q.etaSec)}
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexShrink: 0 }}>
+                        <Badge
+                          tone={
+                            q.status === 'done'
+                              ? 'teal'
+                              : q.status === 'error' || q.status === 'cancelled'
+                                ? 'rose'
+                                : q.status === 'uploading' || q.status === 'indexing'
+                                  ? 'amber'
+                                  : 'slate'
+                          }
+                        >
+                          {q.status === 'uploading'
+                            ? `${q.percent}%`
+                            : q.status === 'indexing'
+                              ? 'Indexando...'
+                              : q.status === 'done'
+                                ? 'Listo'
+                                : q.status === 'error'
+                                  ? 'Error'
+                                  : q.status === 'cancelled'
+                                    ? 'Cancelado'
+                                    : 'En cola'}
+                        </Badge>
+                        {q.status === 'uploading' && (
+                          <Button type="button" variant="danger" size="sm" onClick={() => cancelQueueItem(q.id)}>
+                            Cancelar
+                          </Button>
+                        )}
+                        {(q.status === 'error' || q.status === 'cancelled') && (
+                          <Button type="button" variant="secondary" size="sm" disabled={processingQueue} onClick={() => retrySingleItem(q)}>
+                            Reintentar
+                          </Button>
+                        )}
+                        {q.status !== 'uploading' && (
+                          <Button type="button" variant="ghost" size="sm" onClick={() => removeQueueItem(q.id)} aria-label="Quitar de la cola">
+                            ✕
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div style={{ width: '100%', height: 6, borderRadius: 999, background: 'rgba(148, 163, 184, 0.2)', overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          width: `${q.percent}%`,
+                          height: '100%',
+                          background:
+                            q.status === 'error' || q.status === 'cancelled'
+                              ? 'var(--vtv-rose)'
+                              : 'linear-gradient(90deg, var(--vtv-amber), var(--vtv-teal-bright))',
+                          transition: 'width 0.15s ease',
+                        }}
+                      />
+                    </div>
+
+                    {q.error && <div style={{ fontSize: '0.78rem', color: '#fda4af' }}>{q.error}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+
+          {/* Live Catalog Card Preview */}
+          <Card style={{ display: 'grid', gap: '0.85rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.05rem' }}>Vista previa en el catálogo</h2>
+            <div style={{ display: 'flex', justifyContent: 'center' }}>
+              <div className="vtv-media-card" style={{ width: 290, cursor: 'default', transform: 'none' }}>
+                <div className="vtv-media-thumb">
+                  <Image
+                    src={
+                      posterPreview ||
+                      'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=640&q=80'
+                    }
+                    alt={title || 'Vista previa'}
+                    fill
+                    style={{ objectFit: 'cover' }}
+                  />
+                  <Badge
+                    tone={type === 'adult' ? 'rose' : type === 'show' ? 'teal' : 'amber'}
+                    style={{ position: 'absolute', top: 8, left: 8 }}
+                  >
+                    {type === 'adult' ? 'ADULTOS +18' : type === 'show' ? 'SERIE' : 'PELÍCULA'}
+                  </Badge>
+                  {(rating || type === 'adult') && (
+                    <Badge tone="slate" style={{ position: 'absolute', top: 8, right: 8 }}>
+                      {type === 'adult' ? '+18' : rating}
+                    </Badge>
+                  )}
+                </div>
+                <div style={{ padding: '0.75rem' }}>
+                  <div style={{ fontWeight: 700, fontSize: '0.96rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {title || 'Título de tu película o serie'}
+                  </div>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--vtv-text-muted)', marginTop: 4 }}>
+                    {year}
+                    {durationMin ? ` · ${durationMin} min` : ''}
+                    {genres.length > 0 ? ` · ${genres.slice(0, 2).join(', ')}` : ''}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </Card>
+        </div>
+
+        {/* Right: Metadata Form */}
+        <Card style={{ display: 'grid', gap: '0.95rem' }}>
+          <h2 style={{ margin: 0, fontSize: '1.12rem' }}>2. Metadatos y portada</h2>
+
+          <Field label="Categoría de destino" htmlFor="up-type">
+            <Select
+              id="up-type"
+              value={type}
+              onChange={(e) => {
+                const next = e.target.value as 'movie' | 'show' | 'adult';
+                setType(next);
+                if (next === 'show' && availableSeries.length > 0 && seriesMode === 'existing' && !selectedSeriesFolder) {
+                  onSelectExistingSeries(availableSeries[0].folder_name);
+                }
+              }}
+            >
+              <option value="movie">Película (movies/)</option>
+              <option value="show">Serie (shows/)</option>
+              <option value="adult">Adultos +18 (adult/)</option>
+            </Select>
+          </Field>
+
+          {type === 'show' && (
+            <div style={{ display: 'grid', gap: '0.55rem', padding: '0.75rem', borderRadius: 10, background: 'rgba(7,11,20,0.6)', border: '1px solid var(--vtv-border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.45rem' }}>
+                <span style={{ fontSize: '0.82rem', fontWeight: 600 }}>
+                  {seriesMode === 'existing' ? `Serie existente (${availableSeries.length})` : 'Nueva serie'}
+                </span>
+                <div style={{ display: 'flex', gap: '0.35rem' }}>
+                  {availableSeries.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={seriesMode === 'existing' ? 'primary' : 'secondary'}
+                      onClick={() => {
+                        setSeriesMode('existing');
+                        if (availableSeries[0]) onSelectExistingSeries(selectedSeriesFolder || availableSeries[0].folder_name);
+                      }}
+                    >
+                      Existente
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={seriesMode === 'new' ? 'primary' : 'secondary'}
+                    onClick={() => {
+                      setSeriesMode('new');
+                      setSelectedSeriesFolder('');
+                      setSeason(1);
+                      setEpisode(1);
+                    }}
+                  >
+                    + Nueva
+                  </Button>
+                </div>
+              </div>
+              {seriesMode === 'existing' && availableSeries.length > 0 && (
+                <Select value={selectedSeriesFolder} onChange={(e) => onSelectExistingSeries(e.target.value)}>
+                  <option value="">Selecciona una serie...</option>
+                  {availableSeries.map((s) => (
+                    <option key={s.folder_name} value={s.folder_name}>
+                      {s.title} {s.year ? `(${s.year})` : ''} · {s.episodes_count} cap. (sig: T{s.latest_season}·E{s.next_episode})
+                    </option>
+                  ))}
+                </Select>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 2fr', gap: '0.5rem' }}>
+                <Field label="Temp" htmlFor="up-season">
+                  <Input id="up-season" type="number" min={1} value={season} onChange={(e) => setSeason(Number(e.target.value))} />
+                </Field>
+                <Field label="Ep inicial" htmlFor="up-ep">
+                  <Input id="up-ep" type="number" min={1} value={episode} onChange={(e) => setEpisode(Number(e.target.value))} />
+                </Field>
+                <Field label="Nombre capítulo" htmlFor="up-eptitle">
+                  <Input id="up-eptitle" value={episodeTitle} onChange={(e) => setEpisodeTitle(e.target.value)} placeholder="Opcional" />
+                </Field>
+              </div>
+            </div>
+          )}
+
+          <Field label="Título" htmlFor="up-title">
+            <Input id="up-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="ej. Interestelar" required />
+          </Field>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.6rem' }}>
+            <Field label="Año" htmlFor="up-year">
+              <Input id="up-year" type="number" min={1900} max={2100} value={year} onChange={(e) => setYear(Number(e.target.value))} required />
+            </Field>
+            <Field label="Duración (min)" htmlFor="up-dur">
+              <Input id="up-dur" type="number" min={1} placeholder="120" value={durationMin} onChange={(e) => setDurationMin(e.target.value)} />
+            </Field>
+            <Field label="Clasificación" htmlFor="up-rating">
+              <Select id="up-rating" value={type === 'adult' ? '+18' : rating} onChange={(e) => setRating(e.target.value)}>
+                <option value="G">G (Kids)</option>
+                <option value="PG">PG (Kids)</option>
+                <option value="PG-13">PG-13</option>
+                <option value="R">R</option>
+                <option value="TV-MA">TV-MA</option>
+                <option value="+18">+18</option>
+              </Select>
+            </Field>
+          </div>
+
+          <Field label="Descripción / Sinopsis" htmlFor="up-overview">
+            <Textarea id="up-overview" rows={3} value={overview} onChange={(e) => setOverview(e.target.value)} placeholder="Sinopsis opcional (si queda vacía se completa con TMDB)..." />
+          </Field>
+
+          {/* Genre Chips */}
+          <Field label="Géneros (chips)">
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.35rem' }}>
+              {genres.map((g) => (
                 <button
+                  key={g}
                   type="button"
-                  className={seriesMode === 'new' ? 'btn-primary' : 'btn-secondary'}
-                  style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
-                  onClick={() => {
-                    setSeriesMode('new');
-                    setSelectedSeriesFolder('');
-                    setTitle('');
-                    setSeason(1);
-                    setEpisode(1);
-                  }}
+                  onClick={() => removeGenreChip(g)}
+                  className="vtv-badge vtv-badge-teal"
+                  style={{ cursor: 'pointer' }}
+                  title="Quitar género"
                 >
-                  + Nueva serie
+                  {g} ✕
                 </button>
-              </div>
+              ))}
             </div>
-
-            {seriesMode === 'existing' && availableSeries.length > 0 && (
-              <select
-                className="input"
-                value={selectedSeriesFolder}
-                onChange={(e) => onSelectExistingSeries(e.target.value)}
-              >
-                <option value="">Selecciona una serie...</option>
-                {availableSeries.map((s) => (
-                  <option key={s.folder_name} value={s.folder_name}>
-                    {s.title} {s.year ? `(${s.year})` : ''} · {s.episodes_count} {s.episodes_count === 1 ? 'capítulo' : 'capítulos'} (sig: T{s.latest_season}·E{s.next_episode})
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-        )}
-
-        <input className="input" placeholder="Título" value={title} onChange={(e) => setTitle(e.target.value)} required />
-        <input className="input" type="number" value={year} onChange={(e) => setYear(Number(e.target.value))} required />
-        <textarea
-          className="input"
-          placeholder="Sinopsis (opcional)"
-          value={overview}
-          onChange={(e) => setOverview(e.target.value)}
-          rows={3}
-        />
-        <input
-          className="input"
-          placeholder="Géneros (opcional, separados por coma)"
-          value={genresInput}
-          onChange={(e) => setGenresInput(e.target.value)}
-        />
-        {type === 'show' && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 2fr', gap: '0.5rem' }}>
-            <input className="input" type="number" value={season} onChange={(e) => setSeason(Number(e.target.value))} placeholder="Temp" />
-            <input className="input" type="number" value={episode} onChange={(e) => setEpisode(Number(e.target.value))} placeholder="Ep" />
-            <input className="input" value={episodeTitle} onChange={(e) => setEpisodeTitle(e.target.value)} placeholder="Título episodio" />
-          </div>
-        )}
-        <input type="file" accept=".mp4,.mkv,.webm,.mov,.avi,.srt,.vtt" onChange={(e) => setFile(e.target.files?.[0] ?? null)} required />
-        <button className="btn-primary" type="submit" disabled={uploading}>
-          {uploading ? 'Procesando...' : 'Firmar, Subir e Indexar'}
-        </button>
-        {status && <p style={{ color: '#ccc', margin: 0 }}>{status}</p>}
-
-        {indexResult && (
-          <div style={{ padding: '0.75rem', borderRadius: 8, background: 'rgba(255,255,255,0.05)', fontSize: '0.9rem', display: 'grid', gap: '0.35rem' }}>
-            <strong>Resultado de indexación</strong>
-            <div>
-              ID: <code>{indexResult.item_id}</code> · {indexResult.is_adult ? 'Adultos +18' : indexResult.type}
-              {indexResult.year ? ` (${indexResult.year})` : ''}
+            <div style={{ display: 'flex', gap: '0.45rem' }}>
+              <Input
+                placeholder="Añadir género y pulsar +"
+                value={genreDraft}
+                onChange={(e) => setGenreDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addGenreChip(genreDraft);
+                  }
+                }}
+              />
+              <Button type="button" variant="secondary" onClick={() => addGenreChip(genreDraft)}>
+                +
+              </Button>
             </div>
-            <div>
-              TMDB: {indexResult.tmdb_matched ? 'Encontrado' : 'Sin coincidencia'} ·
-              ffprobe: {indexResult.probe_ok ? 'OK' : 'No disponible'} ·
-              Miniatura: {indexResult.preview_generated ? 'Generada' : 'No generada'}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', marginTop: '0.35rem' }}>
+              {PRESET_GENRES.filter((g) => !genres.includes(g)).map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  onClick={() => addGenreChip(g)}
+                  className="vtv-badge vtv-badge-slate"
+                  style={{ cursor: 'pointer' }}
+                >
+                  + {g}
+                </button>
+              ))}
             </div>
-            {indexResult.metadata_sources && indexResult.metadata_sources.length > 0 && (
-              <div style={{ color: '#9ecbff' }}>
-                Fuentes: {indexResult.metadata_sources.join(', ')}
-              </div>
-            )}
-            {indexResult.warnings && indexResult.warnings.length > 0 && (
-              <ul style={{ margin: '0.25rem 0 0', paddingLeft: '1.2rem', color: '#f5c542' }}>
-                {indexResult.warnings.map((w, idx) => (
-                  <li key={idx}>{w}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
+          </Field>
+
+          {/* Poster Upload */}
+          <Field label="Póster / Portada (opcional)" hint="JPG, PNG o WebP hasta 10 MB. Si no subes uno, TMDB buscará la carátula.">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+              <Button type="button" variant="secondary" size="sm" onClick={() => posterInputRef.current?.click()}>
+                {posterFile ? 'Cambiar portada' : 'Seleccionar portada'}
+              </Button>
+              {posterFile && (
+                <>
+                  <span style={{ fontSize: '0.82rem', color: 'var(--vtv-teal-bright)' }}>{posterFile.name}</span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setPosterFile(null);
+                      setPosterPreview('');
+                    }}
+                  >
+                    Quitar
+                  </Button>
+                </>
+              )}
+              <input
+                ref={posterInputRef}
+                type="file"
+                accept=".jpg,.jpeg,.png,.webp"
+                style={{ display: 'none' }}
+                onChange={(e) => handlePosterSelect(e.target.files?.[0] ?? null)}
+              />
+            </div>
+          </Field>
+
+          <Button type="submit" size="lg" loading={processingQueue} style={{ width: '100%' }}>
+            {processingQueue
+              ? 'Subiendo e indexando cola...'
+              : `Iniciar subida (${queue.filter((q) => q.status !== 'done').length} archivo/s)`}
+          </Button>
+        </Card>
       </form>
 
-      <section className="card" style={{ display: 'grid', gap: '0.85rem' }}>
-        <h2 style={{ margin: 0 }}>Escanear catálogo R2</h2>
-        <p style={{ color: '#aaa', margin: 0, fontSize: '0.9rem' }}>
-          Recorre <code>movies/</code>, <code>shows/</code> y <code>adult/</code> en Cloudflare R2, obtiene metadatos de TMDB, analiza pistas con ffprobe y clasifica automáticamente los videos en <code>adult/</code> como <strong>+18</strong>.
+      {/* R2 Bucket Scanner */}
+      <Card style={{ display: 'grid', gap: '0.85rem' }}>
+        <h2 style={{ margin: 0, fontSize: '1.12rem' }}>Escanear catálogo existente en Cloudflare R2</h2>
+        <p style={{ margin: 0, color: 'var(--vtv-text-muted)', fontSize: '0.88rem' }}>
+          Indexa automáticamente videos de <code>movies/</code>, <code>shows/</code> y <code>adult/</code> (estos últimos quedan clasificados como +18 y ocultos por defecto).
         </p>
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          <input
-            className="input"
+        <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+          <Input
+            style={{ flex: 1, minWidth: 220 }}
             placeholder="Prefijo opcional (ej. movies/, shows/ o adult/)"
             value={scanPrefix}
             onChange={(e) => setScanPrefix(e.target.value)}
-            style={{ flex: 1, minWidth: 220 }}
           />
-          <button className="btn-primary" type="button" onClick={onScanCatalog} disabled={scanning}>
-            {scanning ? 'Escaneando...' : 'Escanear catálogo R2'}
-          </button>
+          <Button type="button" variant="teal" loading={scanning} onClick={onScanCatalog}>
+            {scanning ? 'Escaneando R2...' : 'Escanear catálogo R2'}
+          </Button>
+        </div>
+        {scanSummary && (
+          <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', fontSize: '0.9rem' }}>
+            <Badge tone="slate">Escaneados: {scanSummary.scanned}</Badge>
+            <Badge tone="teal">Indexados: {scanSummary.indexed}</Badge>
+            {scanSummary.failed > 0 && <Badge tone="rose">Fallidos: {scanSummary.failed}</Badge>}
+          </div>
+        )}
+      </Card>
+
+      {/* Paginated Catalog Table */}
+      <Card style={{ display: 'grid', gap: '1rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+          <h2 style={{ margin: 0, fontSize: '1.15rem' }}>Biblioteca indexada ({filteredCatalog.length})</h2>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+            <Input
+              style={{ width: 220, padding: '0.45rem 0.75rem', fontSize: '0.86rem' }}
+              placeholder="Buscar título o capítulo..."
+              value={catalogSearch}
+              onChange={(e) => {
+                setCatalogSearch(e.target.value);
+                setPage(1);
+              }}
+            />
+            {(['all', 'movies', 'series', 'adult'] as const).map((tab) => (
+              <Button
+                key={tab}
+                type="button"
+                size="sm"
+                variant={catalogFilter === tab ? 'primary' : 'secondary'}
+                onClick={() => {
+                  setCatalogFilter(tab);
+                  setPage(1);
+                }}
+              >
+                {tab === 'all' ? 'Todos' : tab === 'movies' ? 'Películas' : tab === 'series' ? 'Series' : 'Adultos +18'}
+              </Button>
+            ))}
+          </div>
         </div>
 
-        {scanError && <p style={{ color: '#ff6b6b', margin: 0 }}>{scanError}</p>}
-
-        {scanSummary && (
-          <div style={{ display: 'grid', gap: '0.75rem' }}>
-            <div style={{ display: 'flex', gap: '1.25rem', fontSize: '0.95rem' }}>
-              <span><strong>Escaneados:</strong> {scanSummary.scanned}</span>
-              <span><strong>Indexados:</strong> {scanSummary.indexed}</span>
-              <span><strong>Fallidos:</strong> {scanSummary.failed}</span>
+        {loadingCatalog ? (
+          <TableSkeleton rows={5} />
+        ) : paginatedCatalog.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '2.5rem 1rem', display: 'grid', justifyItems: 'center', gap: '0.6rem', color: 'var(--vtv-text-muted)' }}>
+            <svg width="56" height="56" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+              <rect x="6" y="14" width="52" height="36" rx="8" stroke="#475569" strokeWidth="2.5" />
+              <path d="M27 25L39 32L27 39V25Z" fill="#334155" />
+            </svg>
+            <strong>No hay elementos para mostrar</strong>
+            <span style={{ fontSize: '0.86rem' }}>Sube un video arriba o escanea tu bucket de R2.</span>
+          </div>
+        ) : (
+          <>
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
+                <thead>
+                  <tr style={{ textAlign: 'left', color: 'var(--vtv-text-muted)', fontSize: '0.76rem', textTransform: 'uppercase', borderBottom: '1px solid var(--vtv-border)' }}>
+                    <th style={{ padding: '0.7rem 0.5rem' }}>Título</th>
+                    <th style={{ padding: '0.7rem 0.5rem' }}>Tipo</th>
+                    <th style={{ padding: '0.7rem 0.5rem' }}>Año / Rating</th>
+                    <th style={{ padding: '0.7rem 0.5rem', textAlign: 'right' }}>Acciones</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paginatedCatalog.map((item) => (
+                    <tr key={item.jellyfin_item_id} style={{ borderBottom: '1px solid rgba(148,163,184,0.1)' }}>
+                      <td style={{ padding: '0.75rem 0.5rem' }}>
+                        <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                          <span>{item.title}</span>
+                          {item.type === 'Series' && (item.season || item.episode) ? (
+                            <Badge tone="teal">
+                              T{item.season || 1}·E{item.episode || 1}
+                            </Badge>
+                          ) : null}
+                          {item.episode_title && (
+                            <span style={{ fontWeight: 400, color: 'var(--vtv-text-muted)' }}>— {item.episode_title}</span>
+                          )}
+                        </div>
+                        {item.genres?.length > 0 && (
+                          <div style={{ fontSize: '0.76rem', color: 'var(--vtv-text-muted)', marginTop: 2 }}>
+                            {item.genres.join(', ')}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ padding: '0.75rem 0.5rem' }}>
+                        <Badge tone={item.is_adult ? 'rose' : item.type === 'Series' ? 'teal' : 'amber'}>
+                          {item.is_adult ? 'ADULTOS +18' : item.type === 'Series' ? 'SERIE' : 'PELÍCULA'}
+                        </Badge>
+                      </td>
+                      <td style={{ padding: '0.75rem 0.5rem', color: 'var(--vtv-text-secondary)' }}>
+                        {item.year ?? '—'} {item.rating ? `· ${item.rating}` : ''}
+                      </td>
+                      <td style={{ padding: '0.75rem 0.5rem', textAlign: 'right' }}>
+                        <div style={{ display: 'inline-flex', gap: '0.4rem' }}>
+                          <Button type="button" variant="secondary" size="sm" onClick={() => openQuickEdit(item)}>
+                            Editar
+                          </Button>
+                          <Button type="button" variant="danger" size="sm" onClick={() => setDeleteTarget(item)}>
+                            Eliminar
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
 
-            {scanSummary.items.length > 0 && (
-              <div style={{ display: 'grid', gap: '0.5rem', maxHeight: 320, overflowY: 'auto' }}>
-                {scanSummary.items.map((item) => (
-                  <div
-                    key={item.item_id}
-                    style={{ padding: '0.65rem', borderRadius: 6, background: 'rgba(255,255,255,0.04)', fontSize: '0.85rem', display: 'grid', gap: '0.2rem' }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-                      <strong>{item.title}</strong> {item.year ? `(${item.year})` : ''} · {item.type}
-                      {item.is_adult && <span className="badge badge-red">+18</span>}
-                    </div>
-                    <div style={{ color: '#999', wordBreak: 'break-all' }}>{item.key}</div>
-                    <div>
-                      TMDB: {item.tmdb_matched ? 'Sí' : 'No'} ·
-                      ffprobe: {item.probe_ok ? 'OK' : 'No'} ·
-                      Miniatura: {item.preview_generated ? 'Sí' : 'No'}
-                    </div>
-                    {item.metadata_sources && item.metadata_sources.length > 0 && (
-                      <div style={{ color: '#9ecbff' }}>Fuentes: {item.metadata_sources.join(', ')}</div>
-                    )}
-                    {item.error && <div style={{ color: '#ff6b6b' }}>Error: {item.error}</div>}
-                    {item.warnings && item.warnings.length > 0 && (
-                      <div style={{ color: '#f5c542' }}>Avisos: {item.warnings.join(' | ')}</div>
-                    )}
-                  </div>
-                ))}
+            {totalPages > 1 && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.5rem' }}>
+                <span style={{ fontSize: '0.84rem', color: 'var(--vtv-text-muted)' }}>
+                  Página {currentPage} de {totalPages}
+                </span>
+                <div style={{ display: 'flex', gap: '0.45rem' }}>
+                  <Button type="button" variant="secondary" size="sm" disabled={currentPage <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+                    ← Anterior
+                  </Button>
+                  <Button type="button" variant="secondary" size="sm" disabled={currentPage >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>
+                    Siguiente →
+                  </Button>
+                </div>
               </div>
             )}
-          </div>
+          </>
         )}
-      </section>
+      </Card>
 
-      <section className="card" style={{ display: 'grid', gap: '0.85rem' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <h2 style={{ margin: 0 }}>Catálogo indexado ({catalogCounts.total})</h2>
-          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', fontSize: '0.8rem' }}>
-            <span className="badge badge-dark">Películas: {catalogCounts.movies}</span>
-            <span className="badge badge-blue">Series: {catalogCounts.series}</span>
-            <span className="badge badge-red">Adultos +18: {catalogCounts.adult}</span>
+      {/* Quick Edit Modal */}
+      <Modal open={Boolean(editingItem)} onClose={() => setEditingItem(null)} title="Edición rápida de contenido" maxWidth={520}>
+        <form onSubmit={saveQuickEdit} style={{ padding: '1.25rem 1.4rem', display: 'grid', gap: '0.9rem' }}>
+          <Field label="Título" htmlFor="ed-title">
+            <Input id="ed-title" value={editForm.title} onChange={(e) => setEditForm({ ...editForm, title: e.target.value })} required />
+          </Field>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
+            <Field label="Año" htmlFor="ed-year">
+              <Input id="ed-year" type="number" value={editForm.year} onChange={(e) => setEditForm({ ...editForm, year: Number(e.target.value) })} />
+            </Field>
+            <Field label="Clasificación" htmlFor="ed-rating">
+              <Input id="ed-rating" value={editForm.rating} onChange={(e) => setEditForm({ ...editForm, rating: e.target.value })} placeholder="PG-13, G, +18..." />
+            </Field>
           </div>
-        </div>
-
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-          <input
-            className="input"
-            placeholder="Filtrar por título..."
-            value={catalogSearch}
-            onChange={(e) => setCatalogSearch(e.target.value)}
-            style={{ flex: 1, minWidth: 200 }}
-          />
-          {(['all', 'movies', 'series', 'adult'] as const).map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              className={catalogFilter === tab ? 'btn-primary' : 'btn-secondary'}
-              style={{ padding: '0.45rem 0.85rem', fontSize: '0.82rem' }}
-              onClick={() => setCatalogFilter(tab)}
-            >
-              {tab === 'all' ? 'Todos' : tab === 'movies' ? 'Películas' : tab === 'series' ? 'Series' : 'Adultos +18'}
-            </button>
-          ))}
-        </div>
-
-        {catalogMessage && <p style={{ color: '#6ee7a8', margin: 0, fontSize: '0.9rem' }}>{catalogMessage}</p>}
-
-        {filteredCatalog.length === 0 ? (
-          <p style={{ color: '#999', margin: 0, fontSize: '0.9rem' }}>No hay ítems en esta vista.</p>
-        ) : (
-          <div style={{ display: 'grid', gap: '0.5rem', maxHeight: 400, overflowY: 'auto' }}>
-            {filteredCatalog.map((item) => {
-              const busy = catalogBusyId === item.jellyfin_item_id;
-              return (
-                <div
-                  key={item.jellyfin_item_id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '0.75rem',
-                    padding: '0.65rem 0.8rem',
-                    borderRadius: 8,
-                    background: 'rgba(255,255,255,0.04)',
-                    border: '1px solid rgba(255,255,255,0.08)',
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-                      <strong>{item.title}</strong>
-                      {item.type === 'Series' && (item.season || item.episode) ? (
-                        <span className="badge badge-blue">
-                          T{item.season || 1}·E{item.episode || 1}
-                        </span>
-                      ) : null}
-                      {item.type === 'Series' && item.episode_title && (
-                        <span style={{ color: '#ddd', fontSize: '0.84rem' }}>— {item.episode_title}</span>
-                      )}
-                      {item.year && <span style={{ color: '#aaa', fontSize: '0.82rem' }}>({item.year})</span>}
-                      <span className={`badge ${item.is_adult ? 'badge-red' : item.type === 'Series' ? 'badge-blue' : 'badge-dark'}`}>
-                        {item.is_adult ? 'ADULTOS +18' : item.type === 'Series' ? 'SERIE' : 'PELÍCULA'}
-                      </span>
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: '0.45rem' }}>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ padding: '0.35rem 0.7rem', fontSize: '0.78rem' }}
-                      disabled={busy}
-                      onClick={() => onToggleAdult(item)}
-                    >
-                      {item.is_adult ? 'Mover a Estándar' : 'Marcar +18'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ padding: '0.35rem 0.7rem', fontSize: '0.78rem', background: 'rgba(229,9,20,0.28)', borderColor: 'rgba(229,9,20,0.5)' }}
-                      disabled={busy}
-                      onClick={() => onDeleteItem(item)}
-                    >
-                      Eliminar
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+          <Field label="Géneros (separados por coma)" htmlFor="ed-genres">
+            <Input id="ed-genres" value={editForm.genresText} onChange={(e) => setEditForm({ ...editForm, genresText: e.target.value })} />
+          </Field>
+          <Field label="Sinopsis" htmlFor="ed-ov">
+            <Textarea id="ed-ov" rows={3} value={editForm.overview} onChange={(e) => setEditForm({ ...editForm, overview: e.target.value })} />
+          </Field>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer', fontSize: '0.9rem' }}>
+            <input
+              type="checkbox"
+              checked={editForm.is_adult}
+              onChange={(e) => setEditForm({ ...editForm, is_adult: e.target.checked })}
+            />
+            <span style={{ color: '#fda4af', fontWeight: 600 }}>Pertenece al catálogo Adultos (+18)</span>
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.55rem' }}>
+            <Button type="button" variant="secondary" onClick={() => setEditingItem(null)}>
+              Cancelar
+            </Button>
+            <Button type="submit" loading={savingEdit}>
+              Guardar cambios
+            </Button>
           </div>
-        )}
-      </section>
+        </form>
+      </Modal>
 
-      {mediaStatus?.jellyfin_active && (
-        <section className="card" style={{ display: 'grid', gap: '0.85rem' }}>
-          <h2 style={{ margin: 0 }}>Sincronizar catálogo desde Jellyfin</h2>
-          <p style={{ color: '#aaa', margin: 0, fontSize: '0.9rem' }}>
-            Consulta la API REST de Jellyfin e importa películas y series en <code>media_catalog</code>.
+      {/* Delete Confirmation Modal */}
+      <Modal open={Boolean(deleteTarget)} onClose={() => setDeleteTarget(null)} title="Confirmar eliminación" maxWidth={420}>
+        <div style={{ padding: '1.25rem 1.4rem', display: 'grid', gap: '1rem' }}>
+          <p style={{ margin: 0, color: 'var(--vtv-text-secondary)', fontSize: '0.92rem' }}>
+            ¿Eliminar <strong>{deleteTarget?.title}</strong> del catálogo de PostgreSQL? El archivo en Cloudflare R2 se conservará intacto.
           </p>
-          <div>
-            <button
-              className="btn-primary"
-              type="button"
-              onClick={onSyncJellyfin}
-              disabled={syncingJellyfin}
-            >
-              {syncingJellyfin ? 'Sincronizando...' : 'Sincronizar catálogo desde Jellyfin'}
-            </button>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.55rem' }}>
+            <Button type="button" variant="secondary" onClick={() => setDeleteTarget(null)}>
+              Cancelar
+            </Button>
+            <Button type="button" variant="danger" loading={deleting} onClick={confirmDeleteItem}>
+              Sí, eliminar
+            </Button>
           </div>
-
-          {jellyfinError && <p style={{ color: '#ff6b6b', margin: 0 }}>{jellyfinError}</p>}
-
-          {jellyfinSummary && (
-            <div style={{ display: 'grid', gap: '0.5rem' }}>
-              <div style={{ display: 'flex', gap: '1.25rem', fontSize: '0.95rem' }}>
-                <span><strong>Total:</strong> {jellyfinSummary.total}</span>
-                <span><strong>Sincronizados:</strong> {jellyfinSummary.synced}</span>
-                <span><strong>Fallidos:</strong> {jellyfinSummary.failed}</span>
-              </div>
-              {jellyfinSummary.errors && jellyfinSummary.errors.length > 0 && (
-                <ul style={{ margin: 0, paddingLeft: '1.2rem', color: '#ff6b6b', fontSize: '0.85rem' }}>
-                  {jellyfinSummary.errors.map((errMsg, idx) => (
-                    <li key={idx}>{errMsg}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </section>
-      )}
-    </main>
+        </div>
+      </Modal>
+    </AdminShell>
   );
 }

@@ -1,33 +1,53 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, FormEvent } from 'react';
+import Image from 'next/image';
 import { useRouter } from 'next/navigation';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, buildLoginRedirectUrl } from '@/lib/api';
 import type { Profile } from '@/lib/types';
+import { Badge, Button, Field, Footer, Input, Modal, Skeleton, VideoTVLogo, useToast } from '@/components/ui';
 
 export default function ProfilesPage() {
   const router = useRouter();
+  const toast = useToast();
+
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [loading, setLoading] = useState(true);
   const [canCreateMore, setCanCreateMore] = useState(false);
   const [pinTarget, setPinTarget] = useState<Profile | null>(null);
   const [pin, setPin] = useState('');
+  const [verifyingPin, setVerifyingPin] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [newIsKids, setNewIsKids] = useState(false);
   const [newPin, setNewPin] = useState('');
   const [error, setError] = useState('');
 
-  const loadProfiles = () =>
-    apiFetch<{ data: Profile[]; can_create_more: boolean }>('/api/profiles')
-      .then((res) => {
-        setProfiles(res.data);
-        setCanCreateMore(res.can_create_more);
-      })
-      .catch(() => router.replace('/login'));
+  const loadProfiles = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ data: Profile[]; can_create_more: boolean }>('/api/profiles');
+      setProfiles(res.data ?? []);
+      setCanCreateMore(Boolean(res.can_create_more));
+    } catch {
+      router.replace(buildLoginRedirectUrl('/profiles'));
+    } finally {
+      setLoading(false);
+    }
+  }, [router]);
 
   useEffect(() => {
+    document.documentElement.removeAttribute('data-theme');
     loadProfiles();
-  }, [router]);
+  }, [loadProfiles]);
+
+  function enterProfile(profile: Profile) {
+    localStorage.setItem('videotv_profile_id', profile.id);
+    localStorage.setItem('videotv_profile_is_kids', profile.is_kids ? '1' : '0');
+    toast.info(`Perfil activo: ${profile.name}`);
+    router.push('/browse');
+  }
 
   function selectProfile(profile: Profile) {
     if (profile.has_pin) {
@@ -36,32 +56,38 @@ export default function ProfilesPage() {
       setError('');
       return;
     }
-    localStorage.setItem('videotv_profile_id', profile.id);
-    router.push('/browse');
+    enterProfile(profile);
   }
 
-  async function confirmPin() {
+  async function confirmPin(e: FormEvent) {
+    e.preventDefault();
     if (!pinTarget) return;
     setError('');
+    setVerifyingPin(true);
     try {
       await apiFetch(`/api/profiles/${pinTarget.id}/verify-pin`, {
         method: 'POST',
         body: JSON.stringify({ pin }),
       });
-      localStorage.setItem('videotv_profile_id', pinTarget.id);
-      router.push('/browse');
+      setPinTarget(null);
+      enterProfile(pinTarget);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PIN incorrecto');
+    } finally {
+      setVerifyingPin(false);
     }
   }
 
-  async function createProfile() {
+  async function createProfile(e: FormEvent) {
+    e.preventDefault();
     setError('');
+    setCreating(true);
     try {
       await apiFetch('/api/profiles', {
         method: 'POST',
-        body: JSON.stringify({ name: newName, is_kids: newIsKids, pin: newPin }),
+        body: JSON.stringify({ name: newName.trim(), is_kids: newIsKids, pin: newPin.trim() }),
       });
+      toast.success(`Perfil "${newName.trim()}" creado`);
       setShowCreate(false);
       setNewName('');
       setNewPin('');
@@ -69,77 +95,181 @@ export default function ProfilesPage() {
       await loadProfiles();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo crear el perfil');
+    } finally {
+      setCreating(false);
     }
   }
 
   return (
-    <main className="profiles-screen">
-      <div style={{ marginBottom: '2rem' }}>
-        <span className="videotv-logo">VideoTV</span>
-      </div>
-      <h1 style={{ fontWeight: 500, fontSize: '2.2rem', marginBottom: '2rem' }}>¿Quién está viendo ahora?</h1>
+    <div className="vtv-profiles-screen">
+      <div style={{ width: '100%', maxWidth: 960, display: 'grid', justifyItems: 'center', gap: '1.75rem', margin: 'auto 0' }}>
+        <VideoTVLogo size="lg" />
 
-      <div style={{ display: 'flex', gap: '1.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-        {profiles.map((p) => (
-          <button key={p.id} className="profile-card" onClick={() => selectProfile(p)}>
-            <div className="profile-avatar-wrapper">
-              <img
-                src={p.avatar_url || `https://api.dicebear.com/7.x/bottts/svg?seed=${p.name}`}
-                alt={p.name}
-                className="profile-avatar-img"
-              />
-              {p.is_kids && <span className="profile-kids-badge">KIDS</span>}
-              {p.has_pin && <span className="profile-pin-badge">🔒</span>}
-            </div>
-            <div style={{ fontSize: '1.05rem', color: '#b3b3b3' }}>{p.name}</div>
-          </button>
-        ))}
+        <div style={{ textAlign: 'center' }}>
+          <h1 style={{ fontWeight: 700, fontSize: 'clamp(1.75rem, 3.5vw, 2.4rem)', margin: '0 0 0.45rem' }}>
+            ¿Quién está viendo ahora?
+          </h1>
+          <p style={{ margin: 0, color: 'var(--vtv-text-muted)', fontSize: '0.95rem' }}>
+            Elige tu perfil para cargar tu lista, recomendaciones y progreso guardado.
+          </p>
+        </div>
 
-        {canCreateMore && (
-          <button className="profile-card" onClick={() => setShowCreate(true)}>
-            <div
-              className="profile-avatar-wrapper"
-              style={{ display: 'grid', placeItems: 'center', fontSize: '3rem', color: '#888' }}
-            >
-              +
-            </div>
-            <div style={{ fontSize: '1.05rem', color: '#b3b3b3' }}>Añadir perfil</div>
-          </button>
+        {loading ? (
+          <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+            {[1, 2].map((i) => (
+              <div key={i} style={{ display: 'grid', justifyItems: 'center', gap: '0.6rem' }}>
+                <Skeleton width={142} height={142} style={{ borderRadius: 18 }} />
+                <Skeleton width={90} height={18} />
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div style={{ display: 'flex', gap: '1.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
+            {profiles.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className="vtv-profile-tile"
+                onClick={() => selectProfile(p)}
+                aria-label={`Entrar con el perfil ${p.name}${p.is_kids ? ' (Modo Kids)' : ''}${p.has_pin ? ' protegido con PIN' : ''}`}
+              >
+                <div className="vtv-profile-avatar">
+                  <Image
+                    src={p.avatar_url || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(p.name)}&backgroundColor=0f172a`}
+                    alt={p.name}
+                    width={142}
+                    height={142}
+                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                  />
+                  {p.is_kids && (
+                    <Badge tone="kids" style={{ position: 'absolute', bottom: 8, right: 8 }}>
+                      KIDS
+                    </Badge>
+                  )}
+                  {p.has_pin && (
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        position: 'absolute',
+                        top: 8,
+                        right: 8,
+                        background: 'rgba(7, 11, 20, 0.82)',
+                        border: '1px solid var(--vtv-border)',
+                        borderRadius: 8,
+                        padding: '0.18rem 0.42rem',
+                        fontSize: '0.75rem',
+                      }}
+                    >
+                      🔒
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: '1.05rem', fontWeight: 600, color: 'var(--vtv-text-secondary)' }}>{p.name}</div>
+              </button>
+            ))}
+
+            {canCreateMore && (
+              <button
+                type="button"
+                className="vtv-profile-tile"
+                onClick={() => {
+                  setError('');
+                  setShowCreate(true);
+                }}
+              >
+                <div
+                  className="vtv-profile-avatar"
+                  style={{ display: 'grid', placeItems: 'center', fontSize: '2.8rem', color: 'var(--vtv-teal-bright)' }}
+                >
+                  +
+                </div>
+                <div style={{ fontSize: '1.02rem', fontWeight: 600, color: 'var(--vtv-text-muted)' }}>Añadir perfil</div>
+              </button>
+            )}
+          </div>
         )}
+
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            localStorage.clear();
+            router.push('/login');
+          }}
+        >
+          Cerrar sesión
+        </Button>
       </div>
 
-      {pinTarget && (
-        <div className="modal-backdrop" onClick={() => setPinTarget(null)}>
-          <div className="card" style={{ maxWidth: 340, width: '100%', display: 'grid', gap: '0.85rem' }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: 0 }}>Perfil bloqueado: {pinTarget.name}</h3>
-            {error && <div style={{ color: '#ff6b6b', fontSize: '0.85rem' }}>{error}</div>}
-            <input className="input" type="password" maxLength={4} value={pin} onChange={(e) => setPin(e.target.value)} placeholder="PIN de 4 dígitos" />
-            <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
-              <button className="btn-secondary" onClick={() => setPinTarget(null)}>Cancelar</button>
-              <button className="btn-primary" onClick={confirmPin}>Entrar</button>
-            </div>
+      <Modal open={Boolean(pinTarget)} onClose={() => setPinTarget(null)} title={pinTarget ? `Perfil protegido: ${pinTarget.name}` : ''} maxWidth={380}>
+        <form onSubmit={confirmPin} style={{ padding: '1.25rem 1.4rem', display: 'grid', gap: '0.95rem' }}>
+          <Field label="Ingresa el PIN de 4 dígitos" htmlFor="profile-pin" error={error}>
+            <Input
+              id="profile-pin"
+              type="password"
+              inputMode="numeric"
+              maxLength={4}
+              value={pin}
+              onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+              placeholder="••••"
+              autoFocus
+              required
+            />
+          </Field>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.55rem' }}>
+            <Button type="button" variant="secondary" onClick={() => setPinTarget(null)}>
+              Cancelar
+            </Button>
+            <Button type="submit" loading={verifyingPin}>
+              Entrar
+            </Button>
           </div>
-        </div>
-      )}
+        </form>
+      </Modal>
 
-      {showCreate && (
-        <div className="modal-backdrop" onClick={() => setShowCreate(false)}>
-          <div className="card" style={{ maxWidth: 380, width: '100%', display: 'grid', gap: '0.85rem' }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: 0 }}>Nuevo perfil</h3>
-            {error && <div style={{ color: '#ff6b6b', fontSize: '0.85rem' }}>{error}</div>}
-            <input className="input" placeholder="Nombre" value={newName} onChange={(e) => setNewName(e.target.value)} />
-            <input className="input" type="password" maxLength={4} placeholder="PIN 4 dígitos (opcional)" value={newPin} onChange={(e) => setNewPin(e.target.value)} />
-            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
-              <input type="checkbox" checked={newIsKids} onChange={(e) => setNewIsKids(e.target.checked)} />
-              Perfil infantil (Kids)
-            </label>
-            <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
-              <button className="btn-secondary" onClick={() => setShowCreate(false)}>Cancelar</button>
-              <button className="btn-primary" onClick={createProfile}>Crear</button>
+      <Modal open={showCreate} onClose={() => setShowCreate(false)} title="Crear nuevo perfil" maxWidth={420}>
+        <form onSubmit={createProfile} style={{ padding: '1.25rem 1.4rem', display: 'grid', gap: '0.95rem' }}>
+          <Field label="Nombre del perfil" htmlFor="new-profile-name">
+            <Input
+              id="new-profile-name"
+              placeholder="ej. Sala, Invitados, Niños"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              required
+            />
+          </Field>
+          <Field label="PIN de 4 dígitos (opcional)" htmlFor="new-profile-pin" hint="Recomendado en perfiles Kids para bloquear la salida.">
+            <Input
+              id="new-profile-pin"
+              type="password"
+              inputMode="numeric"
+              maxLength={4}
+              placeholder="1234"
+              value={newPin}
+              onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+            />
+          </Field>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', fontSize: '0.9rem', cursor: 'pointer' }}>
+            <input type="checkbox" checked={newIsKids} onChange={(e) => setNewIsKids(e.target.checked)} />
+            <span>Activar Modo Kids (catálogo infantil y tema colorido)</span>
+          </label>
+          {error && (
+            <div role="alert" style={{ color: '#fda4af', fontSize: '0.86rem' }}>
+              {error}
             </div>
+          )}
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.55rem' }}>
+            <Button type="button" variant="secondary" onClick={() => setShowCreate(false)}>
+              Cancelar
+            </Button>
+            <Button type="submit" loading={creating}>
+              Crear perfil
+            </Button>
           </div>
-        </div>
-      )}
-    </main>
+        </form>
+      </Modal>
+
+      <Footer />
+    </div>
   );
 }

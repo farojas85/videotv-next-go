@@ -6,7 +6,7 @@ import (
 )
 
 func TestJWTRoundTripAndBcrypt(t *testing.T) {
-	tok, err := SignToken("test-secret", "user-1", "a@b.com", true, time.Hour)
+	tok, err := SignToken("test-secret", "user-1", "admin", true, time.Hour)
 	if err != nil {
 		t.Fatalf("sign failed: %v", err)
 	}
@@ -14,7 +14,7 @@ func TestJWTRoundTripAndBcrypt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse failed: %v", err)
 	}
-	if claims.UserID != "user-1" || !claims.IsAdmin {
+	if claims.UserID != "user-1" || claims.Username != "admin" || !claims.IsAdmin {
 		t.Fatalf("unexpected claims: %+v", claims)
 	}
 

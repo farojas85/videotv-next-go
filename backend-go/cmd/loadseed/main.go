@@ -16,6 +16,7 @@ import (
 )
 
 type ExportUser struct {
+	Username  string `json:"username"`
 	Email     string `json:"email"`
 	ProfileID string `json:"profile_id"`
 	Token     string `json:"token"`
@@ -67,13 +68,14 @@ func main() {
 
 	exported := make([]ExportUser, 0, 500)
 	for u := 1; u <= 500; u++ {
+		username := fmt.Sprintf("loadtest%d", u)
 		email := fmt.Sprintf("loadtest%d@videotv.app", u)
 		var userID, adultProfileID string
 		err := pool.QueryRow(ctx,
-			`INSERT INTO users (id, name, email, password, subscription_status, is_admin, settings, created_at, updated_at)
-			 VALUES (gen_random_uuid(), $1, $2, $3, 'active', false, '{"theme":"dark"}'::jsonb, NOW(), NOW())
+			`INSERT INTO users (id, name, username, email, password, subscription_status, is_admin, settings, created_at, updated_at)
+			 VALUES (gen_random_uuid(), $1, $2, $3, $4, 'active', false, '{"theme":"dark"}'::jsonb, NOW(), NOW())
 			 RETURNING id::text`,
-			fmt.Sprintf("Load User %d", u), email, passHash,
+			fmt.Sprintf("Load User %d", u), username, email, passHash,
 		).Scan(&userID)
 		if err != nil {
 			log.Fatalf("user insert: %v", err)
@@ -112,11 +114,11 @@ func main() {
 			)
 		}
 
-		tok, err := auth.SignToken(cfg.JWTSecret, userID, email, false, 24*time.Hour)
+		tok, err := auth.SignToken(cfg.JWTSecret, userID, username, false, 24*time.Hour)
 		if err != nil {
 			log.Fatalf("sign token: %v", err)
 		}
-		exported = append(exported, ExportUser{Email: email, ProfileID: adultProfileID, Token: tok})
+		exported = append(exported, ExportUser{Username: username, Email: email, ProfileID: adultProfileID, Token: tok})
 	}
 
 	_ = os.MkdirAll("../benchmarks", 0755)

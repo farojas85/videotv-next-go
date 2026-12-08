@@ -116,17 +116,21 @@ func (s *PGCatalogStore) UpsertMedia(ctx context.Context, item CatalogRecord) er
 }
 
 type IndexHints struct {
-	Type         string   `json:"type,omitempty"`
-	IsAdult      *bool    `json:"is_adult,omitempty"`
-	Title        string   `json:"title,omitempty"`
-	Year         int      `json:"year,omitempty"`
-	Overview     string   `json:"overview,omitempty"`
-	Genres       []string `json:"genres,omitempty"`
-	Season       int      `json:"season,omitempty"`
-	Episode      int      `json:"episode,omitempty"`
-	EpisodeTitle string   `json:"episode_title,omitempty"`
-	Subtitles    []string `json:"subtitles,omitempty"`
-	FileSize     int64    `json:"file_size,omitempty"`
+	Type            string   `json:"type,omitempty"`
+	IsAdult         *bool    `json:"is_adult,omitempty"`
+	Title           string   `json:"title,omitempty"`
+	Year            int      `json:"year,omitempty"`
+	Rating          string   `json:"rating,omitempty"`
+	DurationSeconds int      `json:"duration_seconds,omitempty"`
+	PosterURL       string   `json:"poster_url,omitempty"`
+	PosterKey       string   `json:"poster_key,omitempty"`
+	Overview        string   `json:"overview,omitempty"`
+	Genres          []string `json:"genres,omitempty"`
+	Season          int      `json:"season,omitempty"`
+	Episode         int      `json:"episode,omitempty"`
+	EpisodeTitle    string   `json:"episode_title,omitempty"`
+	Subtitles       []string `json:"subtitles,omitempty"`
+	FileSize        int64    `json:"file_size,omitempty"`
 }
 
 type ScanItemResult struct {
@@ -373,7 +377,7 @@ func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (
 		}
 	}
 
-	// Explicit manual hints from admin override overview/genres.
+	// Explicit manual hints from admin override overview/genres/rating/poster/duration.
 	if hints != nil {
 		usedManual := false
 		if ov := strings.TrimSpace(hints.Overview); ov != "" {
@@ -382,6 +386,31 @@ func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (
 		}
 		if cleanedGenres := cleanStringList(hints.Genres); len(cleanedGenres) > 0 {
 			genres = cleanedGenres
+			usedManual = true
+		}
+		if rt := strings.TrimSpace(hints.Rating); rt != "" {
+			rating = rt
+			usedManual = true
+		}
+		if hints.DurationSeconds > 0 {
+			metadata["DurationSeconds"] = hints.DurationSeconds
+			metadata["DurationTicks"] = int64(hints.DurationSeconds) * 10000000
+			usedManual = true
+		}
+		if pk := strings.TrimPrefix(strings.TrimSpace(hints.PosterKey), "/"); pk != "" {
+			metadata["PosterKey"] = pk
+			if s.r2PublicURL != "" {
+				pub := s.r2PublicURL + "/" + pk
+				metadata["PrimaryImageUrl"] = pub
+				metadata["BackdropImageUrl"] = pub
+			}
+			usedManual = true
+		}
+		if pu := strings.TrimSpace(hints.PosterURL); pu != "" {
+			metadata["PrimaryImageUrl"] = pu
+			if _, hasBg := metadata["BackdropImageUrl"]; !hasBg {
+				metadata["BackdropImageUrl"] = pu
+			}
 			usedManual = true
 		}
 		if usedManual {

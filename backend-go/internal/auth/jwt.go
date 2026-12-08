@@ -13,18 +13,18 @@ import (
 )
 
 type Claims struct {
-	UserID  string `json:"uid"`
-	Email   string `json:"email"`
-	IsAdmin bool   `json:"is_admin"`
+	UserID   string `json:"uid"`
+	Username string `json:"username"`
+	IsAdmin  bool   `json:"is_admin"`
 	jwt.RegisteredClaims
 }
 
-func SignToken(secret, userID, email string, isAdmin bool, ttl time.Duration) (string, error) {
+func SignToken(secret, userID, username string, isAdmin bool, ttl time.Duration) (string, error) {
 	now := time.Now()
 	claims := Claims{
-		UserID:  userID,
-		Email:   email,
-		IsAdmin: isAdmin,
+		UserID:   userID,
+		Username: username,
+		IsAdmin:  isAdmin,
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),

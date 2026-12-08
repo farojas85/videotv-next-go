@@ -7,7 +7,8 @@ export interface CatalogPermissions {
 export interface User {
   id: string;
   name: string;
-  email: string;
+  username: string;
+  email?: string | null;
   subscription_status: string;
   is_admin: boolean;
   catalog_permissions?: CatalogPermissions;
@@ -61,14 +62,39 @@ export interface SeriesEpisodesResponse {
   };
 }
 
+export interface MediaDetailResponse {
+  status: string;
+  data: {
+    media: MediaItem;
+    duration_seconds?: number;
+    resolution?: string;
+    episodes: EpisodeItem[];
+    in_my_list: boolean;
+    progress: {
+      position_seconds: number;
+      percentage: number;
+    };
+    similar: MediaItem[];
+  };
+}
+
 export interface HomeResponse {
   status: string;
   is_admin?: boolean;
+  user?: {
+    id: string;
+    name: string;
+    username: string;
+    is_admin: boolean;
+  };
   profile: Profile;
   catalog_permissions?: CatalogPermissions;
   my_list_ids: string[];
   data: {
     featured: MediaItem[];
+    trending?: MediaItem[];
+    newest?: MediaItem[];
+    recommended?: MediaItem[];
     continue_watching: Array<{
       progress_id: string;
       position_seconds: number;
@@ -106,7 +132,8 @@ export interface StreamResponse {
 export interface AdminUser {
   id: string;
   name: string;
-  email: string;
+  username: string;
+  email?: string | null;
   is_admin: boolean;
   subscription_status: 'active' | 'suspended' | string;
   catalog_permissions: CatalogPermissions;

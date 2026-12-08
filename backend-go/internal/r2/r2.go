@@ -27,6 +27,13 @@ var allowedExtensions = map[string]string{
 	"vtt":  "text/vtt",
 }
 
+var allowedPosterExtensions = map[string]string{
+	"jpg":  "image/jpeg",
+	"jpeg": "image/jpeg",
+	"png":  "image/png",
+	"webp": "image/webp",
+}
+
 var errNotConfigured = errors.New("r2 client not configured")
 
 type ObjectInfo struct {
@@ -107,6 +114,26 @@ func BuildMediaKey(mediaType, title string, year int, season, episode int, episo
 	}
 	return fmt.Sprintf("shows/%s/Season %02d/%s - S%02dE%02d%s%s.%s",
 		folder, season, safeTitle, season, episode, epPart, subSuffix, ext), mime, nil
+}
+
+func BuildPosterKey(title string, year int, filename string) (key string, contentType string, err error) {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(filename)), ".")
+	if ext == "" {
+		ext = "jpg"
+	}
+	mime, ok := allowedPosterExtensions[ext]
+	if !ok {
+		return "", "", fmt.Errorf("unsupported poster extension: .%s", ext)
+	}
+	safeTitle := SanitizeSegment(title)
+	if safeTitle == "" {
+		safeTitle = "media"
+	}
+	stamp := time.Now().UTC().Unix()
+	if year > 0 {
+		return fmt.Sprintf("posters/%s (%d)-%d.%s", safeTitle, year, stamp, ext), mime, nil
+	}
+	return fmt.Sprintf("posters/%s-%d.%s", safeTitle, stamp, ext), mime, nil
 }
 
 // KeyFromMediaPath converts a Jellyfin container path (/media/movies/...) to an R2 object key (movies/...).
