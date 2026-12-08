@@ -1079,14 +1079,17 @@ func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
 func (a *API) UpdateCatalogItem(w http.ResponseWriter, r *http.Request) {
 	itemID := chi.URLParam(r, "itemId")
 	var body struct {
-		Title     *string   `json:"title"`
-		Overview  *string   `json:"overview"`
-		Year      *int      `json:"year"`
-		Rating    *string   `json:"rating"`
-		Genres    *[]string `json:"genres"`
-		IsAdult   *bool     `json:"is_adult"`
-		PosterURL *string   `json:"poster_url"`
-		PosterKey *string   `json:"poster_key"`
+		Title        *string   `json:"title"`
+		Overview     *string   `json:"overview"`
+		Year         *int      `json:"year"`
+		Rating       *string   `json:"rating"`
+		Genres       *[]string `json:"genres"`
+		IsAdult      *bool     `json:"is_adult"`
+		PosterURL    *string   `json:"poster_url"`
+		PosterKey    *string   `json:"poster_key"`
+		Season       *int      `json:"season"`
+		Episode      *int      `json:"episode"`
+		EpisodeTitle *string   `json:"episode_title"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "JSON inválido."})
@@ -1148,6 +1151,20 @@ func (a *API) UpdateCatalogItem(w http.ResponseWriter, r *http.Request) {
 		pu := strings.TrimSpace(*body.PosterURL)
 		meta["PrimaryImageUrl"] = pu
 		meta["BackdropImageUrl"] = pu
+	}
+	if body.Season != nil && *body.Season > 0 {
+		meta["Season"] = *body.Season
+	}
+	if body.Episode != nil && *body.Episode > 0 {
+		meta["Episode"] = *body.Episode
+	}
+	if body.EpisodeTitle != nil {
+		et := strings.TrimSpace(*body.EpisodeTitle)
+		if et == "" {
+			delete(meta, "EpisodeTitle")
+		} else {
+			meta["EpisodeTitle"] = et
+		}
 	}
 	updatedMetaRaw, _ := json.Marshal(meta)
 

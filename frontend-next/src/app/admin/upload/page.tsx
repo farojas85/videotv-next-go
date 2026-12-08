@@ -44,8 +44,58 @@ interface QueueFileItem {
   percent: number;
   speedBps: number;
   etaSec: number;
+  season: number;
+  episode: number;
+  episodeTitle: string;
   targetPath?: string;
   error?: string;
+}
+
+function parseEpisodeFromFilename(
+  filename: string,
+  defaultSeason: number,
+  fallbackEpisode: number
+): { season: number; episode: number; episodeTitle: string } {
+  const stem = filename.replace(/\.[^.]+$/, '').trim();
+
+  // 1. S01E23 - Title or 1x23 - Title
+  const seMatch = stem.match(/(?:^|[\s._\-])(?:S(\d{1,2})E(\d{1,3})|(\d{1,2})x(\d{1,3}))(?:[\s._\-:]*(.*))?$/i);
+  if (seMatch) {
+    const s = Number(seMatch[1] || seMatch[3]) || defaultSeason;
+    const e = Number(seMatch[2] || seMatch[4]) || fallbackEpisode;
+    const t = (seMatch[5] || '').replace(/^[\s\-–—._:]+/, '').trim();
+    return { season: s, episode: e, episodeTitle: t };
+  }
+
+  // 2. Cap 23 - Title / Capitulo 23 - Title / Episodio 23 - Title
+  const wordMatch = stem.match(/\b(?:cap[ií]tulo|cap|episodio|ep)\.?\s*(\d{1,3})(?:[\s\-–—._:]*(.*))?$/i);
+  if (wordMatch) {
+    const e = Number(wordMatch[1]) || fallbackEpisode;
+    const t = (wordMatch[2] || '').replace(/^[\s\-–—._:]+/, '').trim();
+    return { season: defaultSeason, episode: e, episodeTitle: t };
+  }
+
+  // 3. "Los Tres Chiflados 023 - Retorno a el Bosque" or "023 - Retorno a el Bosque"
+  const dashNumMatch = stem.match(/^(?:.*?\s)?(\d{1,3})\s*[-–—]\s*(.+)$/);
+  if (dashNumMatch) {
+    const e = Number(dashNumMatch[1]) || fallbackEpisode;
+    const t = dashNumMatch[2].trim();
+    return { season: defaultSeason, episode: e, episodeTitle: t };
+  }
+
+  // 4. Leading number "023 Retorno a el Bosque"
+  const leadMatch = stem.match(/^(\d{1,3})[\s._]+(.+)$/);
+  if (leadMatch) {
+    const e = Number(leadMatch[1]) || fallbackEpisode;
+    const t = leadMatch[2].replace(/[._]+/g, ' ').trim();
+    return { season: defaultSeason, episode: e, episodeTitle: t };
+  }
+
+  return {
+    season: defaultSeason,
+    episode: fallbackEpisode,
+    episodeTitle: stem.replace(/[._]+/g, ' ').trim(),
+  };
 }
 
 const ALLOWED_VIDEO_EXTS = new Set(['mp4', 'mkv', 'webm', 'mov', 'avi', 'srt', 'vtt']);
@@ -123,7 +173,17 @@ export default function AdminUploadPage() {
 
   // Quick edit & delete confirmation modals
   const [editingItem, setEditingItem] = useState<MediaItem | null>(null);
-  const [editForm, setEditForm] = useState({ title: '', year: 2026, rating: '', overview: '', genresText: '', is_adult: false });
+  const [editForm, setEditForm] = useState({
+    title: '',
+    year: 2026,
+    rating: '',
+    overview: '',
+    genresText: '',
+    is_adult: false,
+    season: 1,
+    episode: 1,
+    episode_title: '',
+  });
   const [savingEdit, setSavingEdit] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<MediaItem | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -199,11 +259,16 @@ export default function AdminUploadPage() {
   }
 
   function enqueueFiles(fileList: FileList | File[]) {
-    const incoming = Array.from(fileList);
+    const incoming = Array.from(fileList).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+    );
     if (incoming.length === 0) return;
 
     const valid: QueueFileItem[] = [];
     const rejected: string[] = [];
+
+    const existingMaxEp = queue.reduce((max, it) => Math.max(max, it.episode || 0), 0);
+    let nextFallbackEp = existingMaxEp > 0 ? existingMaxEp + 1 : episode;
 
     for (const file of incoming) {
       const ext = file.name.split('.').pop()?.toLowerCase() || '';
@@ -215,6 +280,9 @@ export default function AdminUploadPage() {
         rejected.push(`${file.name} (supera 20 GB)`);
         continue;
       }
+      const parsedEp = parseEpisodeFromFilename(file.name, season || 1, nextFallbackEp);
+      nextFallbackEp = Math.max(nextFallbackEp + 1, parsedEp.episode + 1);
+
       valid.push({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         file,
@@ -222,6 +290,9 @@ export default function AdminUploadPage() {
         percent: 0,
         speedBps: 0,
         etaSec: 0,
+        season: parsedEp.season,
+        episode: parsedEp.episode,
+        episodeTitle: parsedEp.episodeTitle,
       });
     }
 
@@ -241,6 +312,30 @@ export default function AdminUploadPage() {
       }
       setQueue((prev) => [...prev, ...valid]);
     }
+  }
+
+  function moveQueueItem(index: number, delta: -1 | 1) {
+    setQueue((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      return copy;
+    });
+  }
+
+  function autoNumberQueue() {
+    let epCursor = Math.max(1, episode || 1);
+    const sNum = Math.max(1, season || 1);
+    setQueue((prev) =>
+      prev.map((it) => {
+        if (it.status === 'done') return it;
+        const assigned = epCursor++;
+        return { ...it, season: sNum, episode: assigned };
+      })
+    );
+    toast.info(`Cola renumerada desde T${sNum}·E${Math.max(1, episode || 1)}`);
   }
 
   function onDrop(e: DragEvent<HTMLDivElement>) {
@@ -291,10 +386,13 @@ export default function AdminUploadPage() {
 
   async function processSingleItem(
     item: QueueFileItem,
-    epNumber: number,
     posterMeta: { posterKey: string; posterUrl: string }
   ) {
     const baseTitle = title.trim() || item.file.name.replace(/\.[^.]+$/, '');
+    const epSeason = type === 'show' ? Math.max(1, item.season || season || 1) : 0;
+    const epNumber = type === 'show' ? Math.max(1, item.episode || episode || 1) : 0;
+    const epTitle = type === 'show' ? (item.episodeTitle || episodeTitle || '').trim() : '';
+
     updateQueueItem(item.id, { status: 'uploading', percent: 0, error: undefined });
 
     try {
@@ -309,9 +407,9 @@ export default function AdminUploadPage() {
           title: baseTitle,
           year,
           filename: item.file.name,
-          season: type === 'show' ? season : 0,
-          episode: type === 'show' ? epNumber : 0,
-          episode_title: type === 'show' ? episodeTitle : '',
+          season: epSeason,
+          episode: epNumber,
+          episode_title: epTitle,
         }),
       });
 
@@ -351,14 +449,18 @@ export default function AdminUploadPage() {
           poster_url: posterMeta.posterUrl || undefined,
           overview: overview.trim() || undefined,
           genres: genres.length > 0 ? genres : undefined,
-          season: type === 'show' ? season : 0,
-          episode: type === 'show' ? epNumber : 0,
-          episode_title: type === 'show' ? episodeTitle : '',
+          season: epSeason,
+          episode: epNumber,
+          episode_title: epTitle,
         }),
       });
 
       updateQueueItem(item.id, { status: 'done', percent: 100 });
-      toast.success(`Subido e indexado: ${item.file.name}`);
+      toast.success(
+        type === 'show'
+          ? `Subido T${epSeason}·E${epNumber}${epTitle ? ` — ${epTitle}` : ''}`
+          : `Subido e indexado: ${item.file.name}`
+      );
     } catch (err) {
       xhrMapRef.current.delete(item.id);
       const msg = err instanceof Error ? err.message : 'Error al subir archivo';
@@ -388,14 +490,14 @@ export default function AdminUploadPage() {
         posterMeta = await uploadPosterIfSelected();
       }
 
-      let currentEp = episode;
+      let maxEpUploaded = episode;
       for (const item of pending) {
-        await processSingleItem(item, currentEp, posterMeta);
-        if (type === 'show') {
-          currentEp++;
+        await processSingleItem(item, posterMeta);
+        if (type === 'show' && item.episode >= maxEpUploaded) {
+          maxEpUploaded = item.episode + 1;
         }
       }
-      if (type === 'show') setEpisode(currentEp);
+      if (type === 'show') setEpisode(maxEpUploaded);
       await loadCatalog();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Error en la cola de subida');
@@ -408,7 +510,7 @@ export default function AdminUploadPage() {
     setProcessingQueue(true);
     try {
       const posterMeta = posterFile ? await uploadPosterIfSelected() : { posterKey: '', posterUrl: '' };
-      await processSingleItem(item, episode, posterMeta);
+      await processSingleItem(item, posterMeta);
       await loadCatalog();
     } finally {
       setProcessingQueue(false);
@@ -442,6 +544,9 @@ export default function AdminUploadPage() {
       overview: item.overview || '',
       genresText: (item.genres || []).join(', '),
       is_adult: Boolean(item.is_adult),
+      season: item.season || 1,
+      episode: item.episode || 1,
+      episode_title: item.episode_title || '',
     });
   }
 
@@ -454,16 +559,22 @@ export default function AdminUploadPage() {
         .split(',')
         .map((g) => g.trim())
         .filter(Boolean);
+      const payload: Record<string, unknown> = {
+        title: editForm.title.trim(),
+        year: Number(editForm.year) || 2026,
+        rating: editForm.rating.trim(),
+        overview: editForm.overview.trim(),
+        genres: parsedGenres,
+        is_adult: editForm.is_adult,
+      };
+      if (editingItem.type === 'Series') {
+        payload.season = Number(editForm.season) || 1;
+        payload.episode = Number(editForm.episode) || 1;
+        payload.episode_title = editForm.episode_title.trim();
+      }
       const res = await apiFetch<{ message?: string }>(`/api/admin/media/catalog/${editingItem.jellyfin_item_id}`, {
         method: 'PATCH',
-        body: JSON.stringify({
-          title: editForm.title.trim(),
-          year: Number(editForm.year) || 2026,
-          rating: editForm.rating.trim(),
-          overview: editForm.overview.trim(),
-          genres: parsedGenres,
-          is_adult: editForm.is_adult,
-        }),
+        body: JSON.stringify(payload),
       });
       toast.success(res.message || 'Catálogo actualizado');
       setEditingItem(null);
@@ -619,37 +730,51 @@ export default function AdminUploadPage() {
 
             {queue.length > 0 && (
               <div style={{ display: 'grid', gap: '0.65rem' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.45rem' }}>
                   <strong style={{ fontSize: '0.88rem' }}>Cola de subida ({queue.length})</strong>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={processingQueue}
-                    onClick={() => setQueue([])}
-                  >
-                    Limpiar cola
-                  </Button>
+                  <div style={{ display: 'flex', gap: '0.4rem' }}>
+                    {type === 'show' && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={processingQueue}
+                        onClick={autoNumberQueue}
+                        title="Renumerar capítulos en orden desde Temp / Ep inicial"
+                      >
+                        Autonumerar (T{season}·E{episode}+)
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={processingQueue}
+                      onClick={() => setQueue([])}
+                    >
+                      Limpiar cola
+                    </Button>
+                  </div>
                 </div>
 
-                {queue.map((q) => (
+                {queue.map((q, idx) => (
                   <div
                     key={q.id}
                     style={{
-                      padding: '0.8rem',
+                      padding: '0.85rem',
                       borderRadius: 10,
                       background: 'rgba(7, 11, 20, 0.72)',
                       border: '1px solid var(--vtv-border)',
                       display: 'grid',
-                      gap: '0.45rem',
+                      gap: '0.55rem',
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, fontSize: '0.88rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <div style={{ fontWeight: 600, fontSize: '0.86rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {q.file.name}
                         </div>
-                        <div style={{ fontSize: '0.76rem', color: 'var(--vtv-text-muted)' }}>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--vtv-text-muted)' }}>
                           {formatBytes(q.file.size)}
                           {q.status === 'uploading' && (
                             <>
@@ -659,7 +784,33 @@ export default function AdminUploadPage() {
                         </div>
                       </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexShrink: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', flexShrink: 0 }}>
+                        {type === 'show' && q.status !== 'uploading' && q.status !== 'done' && queue.length > 1 && (
+                          <>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={idx === 0 || processingQueue}
+                              onClick={() => moveQueueItem(idx, -1)}
+                              aria-label="Subir posición"
+                              style={{ padding: '0.25rem 0.45rem' }}
+                            >
+                              ↑
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={idx === queue.length - 1 || processingQueue}
+                              onClick={() => moveQueueItem(idx, 1)}
+                              aria-label="Bajar posición"
+                              style={{ padding: '0.25rem 0.45rem' }}
+                            >
+                              ↓
+                            </Button>
+                          </>
+                        )}
                         <Badge
                           tone={
                             q.status === 'done'
@@ -700,6 +851,40 @@ export default function AdminUploadPage() {
                         )}
                       </div>
                     </div>
+
+                    {type === 'show' && (
+                      <div style={{ display: 'grid', gridTemplateColumns: '68px 76px 1fr', gap: '0.45rem', alignItems: 'center' }}>
+                        <Input
+                          type="number"
+                          min={1}
+                          aria-label="Temporada del archivo"
+                          disabled={q.status === 'uploading' || q.status === 'done'}
+                          value={q.season}
+                          onChange={(e) => updateQueueItem(q.id, { season: Math.max(1, Number(e.target.value) || 1) })}
+                          style={{ padding: '0.38rem 0.5rem', fontSize: '0.82rem' }}
+                          title="Temporada"
+                        />
+                        <Input
+                          type="number"
+                          min={1}
+                          aria-label="Número de capítulo"
+                          disabled={q.status === 'uploading' || q.status === 'done'}
+                          value={q.episode}
+                          onChange={(e) => updateQueueItem(q.id, { episode: Math.max(1, Number(e.target.value) || 1) })}
+                          style={{ padding: '0.38rem 0.5rem', fontSize: '0.82rem' }}
+                          title="Número de capítulo"
+                        />
+                        <Input
+                          type="text"
+                          aria-label="Título individual del capítulo"
+                          disabled={q.status === 'uploading' || q.status === 'done'}
+                          value={q.episodeTitle}
+                          onChange={(e) => updateQueueItem(q.id, { episodeTitle: e.target.value })}
+                          placeholder="Título del capítulo"
+                          style={{ padding: '0.38rem 0.6rem', fontSize: '0.82rem' }}
+                        />
+                      </div>
+                    )}
 
                     <div style={{ width: '100%', height: 6, borderRadius: 999, background: 'rgba(148, 163, 184, 0.2)', overflow: 'hidden' }}>
                       <div
@@ -1109,6 +1294,19 @@ export default function AdminUploadPage() {
           <Field label="Título" htmlFor="ed-title">
             <Input id="ed-title" value={editForm.title} onChange={(e) => setEditForm({ ...editForm, title: e.target.value })} required />
           </Field>
+          {editingItem?.type === 'Series' && (
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 2fr', gap: '0.55rem' }}>
+              <Field label="Temporada" htmlFor="ed-season">
+                <Input id="ed-season" type="number" min={1} value={editForm.season} onChange={(e) => setEditForm({ ...editForm, season: Number(e.target.value) })} />
+              </Field>
+              <Field label="Capítulo #" htmlFor="ed-ep">
+                <Input id="ed-ep" type="number" min={1} value={editForm.episode} onChange={(e) => setEditForm({ ...editForm, episode: Number(e.target.value) })} />
+              </Field>
+              <Field label="Título del capítulo" htmlFor="ed-eptitle">
+                <Input id="ed-eptitle" value={editForm.episode_title} onChange={(e) => setEditForm({ ...editForm, episode_title: e.target.value })} />
+              </Field>
+            </div>
+          )}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
             <Field label="Año" htmlFor="ed-year">
               <Input id="ed-year" type="number" value={editForm.year} onChange={(e) => setEditForm({ ...editForm, year: Number(e.target.value) })} />
