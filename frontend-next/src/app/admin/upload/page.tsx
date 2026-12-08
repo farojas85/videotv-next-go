@@ -1,22 +1,88 @@
 'use client';
 
-import { useState, FormEvent } from 'react';
+import { useState, useEffect, FormEvent } from 'react';
 import Link from 'next/link';
 import { apiFetch } from '@/lib/api';
+
+interface AdminMediaStatus {
+  jellyfin_active: boolean;
+  jellyfin_configured: boolean;
+  r2_configured: boolean;
+  tmdb_configured: boolean;
+  omdb_configured: boolean;
+}
+
+interface JellyfinSyncSummary {
+  total: number;
+  synced: number;
+  failed: number;
+  errors?: string[];
+}
+
+interface ScanItemResult {
+  item_id: string;
+  key: string;
+  title: string;
+  type: string;
+  year?: number;
+  tmdb_matched: boolean;
+  probe_ok: boolean;
+  preview_generated: boolean;
+  metadata_sources?: string[];
+  warnings?: string[];
+  error?: string;
+}
+
+interface ScanSummary {
+  scanned: number;
+  indexed: number;
+  failed: number;
+  items: ScanItemResult[];
+}
 
 export default function AdminUploadPage() {
   const [title, setTitle] = useState('');
   const [year, setYear] = useState(2026);
   const [type, setType] = useState<'movie' | 'show'>('movie');
+  const [overview, setOverview] = useState('');
+  const [genresInput, setGenresInput] = useState('');
   const [season, setSeason] = useState(1);
   const [episode, setEpisode] = useState(1);
   const [episodeTitle, setEpisodeTitle] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [status, setStatus] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [indexResult, setIndexResult] = useState<ScanItemResult | null>(null);
+
+  const [scanPrefix, setScanPrefix] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState('');
+  const [scanSummary, setScanSummary] = useState<ScanSummary | null>(null);
+
+  const [mediaStatus, setMediaStatus] = useState<AdminMediaStatus | null>(null);
+  const [syncingJellyfin, setSyncingJellyfin] = useState(false);
+  const [jellyfinError, setJellyfinError] = useState('');
+  const [jellyfinSummary, setJellyfinSummary] = useState<JellyfinSyncSummary | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<AdminMediaStatus>('/api/admin/media/status')
+      .then((res) => {
+        if (!cancelled) setMediaStatus(res);
+      })
+      .catch(() => {
+        // Ignore status fetch failure; badges simply remain hidden
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
     if (!file) return;
+    setUploading(true);
+    setIndexResult(null);
     setStatus('Generando Presigned PUT URL...');
     try {
       const presign = await apiFetch<{ target_path: string; upload_url: string; headers: Record<string, string> }>(
@@ -36,21 +102,114 @@ export default function AdminUploadPage() {
       );
 
       setStatus(`URL generada para ${presign.target_path}. Subiendo a R2...`);
-      await fetch(presign.upload_url, {
+      const uploadRes = await fetch(presign.upload_url, {
         method: 'PUT',
         headers: presign.headers,
         body: file,
       });
-      setStatus(`Subida completada en R2: ${presign.target_path}`);
+      if (!uploadRes.ok) {
+        throw new Error(`Error al subir a R2 (HTTP ${uploadRes.status})`);
+      }
+
+      setStatus(`Subida completada en R2: ${presign.target_path}. Indexando metadatos...`);
+      const parsedGenres = genresInput
+        .split(',')
+        .map((g) => g.trim())
+        .filter(Boolean);
+      const indexed = await apiFetch<ScanItemResult>('/api/admin/media/index', {
+        method: 'POST',
+        body: JSON.stringify({
+          key: presign.target_path,
+          type,
+          title,
+          year,
+          overview: overview.trim() || undefined,
+          genres: parsedGenres.length > 0 ? parsedGenres : undefined,
+          season: type === 'show' ? season : 0,
+          episode: type === 'show' ? episode : 0,
+          episode_title: type === 'show' ? episodeTitle : '',
+        }),
+      });
+      setIndexResult(indexed);
+      setStatus(`Subida e indexación completadas: ${indexed.title} (${indexed.item_id})`);
     } catch (err) {
       setStatus(err instanceof Error ? err.message : 'Error al subir');
+    } finally {
+      setUploading(false);
     }
   }
 
+  async function onScanCatalog() {
+    setScanning(true);
+    setScanError('');
+    setScanSummary(null);
+    try {
+      const summary = await apiFetch<ScanSummary>('/api/admin/media/scan', {
+        method: 'POST',
+        body: JSON.stringify({ prefix: scanPrefix.trim() }),
+      });
+      setScanSummary(summary);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Error al escanear catálogo R2');
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function onSyncJellyfin() {
+    setSyncingJellyfin(true);
+    setJellyfinError('');
+    setJellyfinSummary(null);
+    try {
+      const summary = await apiFetch<JellyfinSyncSummary>('/api/admin/media/sync-jellyfin', {
+        method: 'POST',
+      });
+      setJellyfinSummary(summary);
+    } catch (err) {
+      setJellyfinError(err instanceof Error ? err.message : 'Error al sincronizar catálogo desde Jellyfin');
+    } finally {
+      setSyncingJellyfin(false);
+    }
+  }
+
+  const badgeStyle = (active: boolean) => ({
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '0.35rem',
+    padding: '0.2rem 0.6rem',
+    borderRadius: 999,
+    fontSize: '0.78rem',
+    fontWeight: 600,
+    background: active ? 'rgba(46, 204, 113, 0.16)' : 'rgba(255, 255, 255, 0.07)',
+    color: active ? '#6ee7a8' : '#aaa',
+    border: `1px solid ${active ? 'rgba(46, 204, 113, 0.4)' : 'rgba(255, 255, 255, 0.12)'}`,
+  });
+
   return (
-    <main style={{ maxWidth: 640, margin: '0 auto', padding: '2rem' }}>
-      <Link href="/browse" className="btn-secondary">← Volver</Link>
-      <h1>Subida directa a Cloudflare R2</h1>
+    <main style={{ maxWidth: 720, margin: '0 auto', padding: '2rem', display: 'grid', gap: '1.5rem' }}>
+      <div style={{ display: 'grid', gap: '0.65rem' }}>
+        <div>
+          <Link href="/browse" className="btn-secondary">← Volver</Link>
+        </div>
+        <h1 style={{ margin: 0 }}>Subida directa a Cloudflare R2</h1>
+        {mediaStatus && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+            <span style={badgeStyle(mediaStatus.r2_configured)}>
+              R2: {mediaStatus.r2_configured ? 'Configurado' : 'Sin configurar'}
+            </span>
+            <span style={badgeStyle(mediaStatus.tmdb_configured)}>
+              TMDB: {mediaStatus.tmdb_configured ? 'Configurado' : 'Sin configurar'}
+            </span>
+            <span style={badgeStyle(mediaStatus.omdb_configured)}>
+              OMDb: {mediaStatus.omdb_configured ? 'Configurado' : 'Sin configurar'}
+            </span>
+            <span style={badgeStyle(mediaStatus.jellyfin_active)}>
+              Jellyfin: {mediaStatus.jellyfin_active ? 'Activo' : 'Desactivado'}
+            </span>
+          </div>
+        )}
+      </div>
+
       <form onSubmit={onSubmit} className="card" style={{ display: 'grid', gap: '0.85rem' }}>
         <select className="input" value={type} onChange={(e) => setType(e.target.value as 'movie' | 'show')}>
           <option value="movie">Película</option>
@@ -58,6 +217,19 @@ export default function AdminUploadPage() {
         </select>
         <input className="input" placeholder="Título" value={title} onChange={(e) => setTitle(e.target.value)} required />
         <input className="input" type="number" value={year} onChange={(e) => setYear(Number(e.target.value))} required />
+        <textarea
+          className="input"
+          placeholder="Sinopsis (opcional)"
+          value={overview}
+          onChange={(e) => setOverview(e.target.value)}
+          rows={3}
+        />
+        <input
+          className="input"
+          placeholder="Géneros (opcional, separados por coma)"
+          value={genresInput}
+          onChange={(e) => setGenresInput(e.target.value)}
+        />
         {type === 'show' && (
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 2fr', gap: '0.5rem' }}>
             <input className="input" type="number" value={season} onChange={(e) => setSeason(Number(e.target.value))} placeholder="Temp" />
@@ -66,9 +238,132 @@ export default function AdminUploadPage() {
           </div>
         )}
         <input type="file" accept=".mp4,.mkv,.webm,.mov,.avi,.srt,.vtt" onChange={(e) => setFile(e.target.files?.[0] ?? null)} required />
-        <button className="btn-primary" type="submit">Firmar y Subir a R2</button>
+        <button className="btn-primary" type="submit" disabled={uploading}>
+          {uploading ? 'Procesando...' : 'Firmar, Subir e Indexar'}
+        </button>
         {status && <p style={{ color: '#ccc', margin: 0 }}>{status}</p>}
+
+        {indexResult && (
+          <div style={{ padding: '0.75rem', borderRadius: 8, background: 'rgba(255,255,255,0.05)', fontSize: '0.9rem', display: 'grid', gap: '0.35rem' }}>
+            <strong>Resultado de indexación</strong>
+            <div>ID: <code>{indexResult.item_id}</code> · {indexResult.type}{indexResult.year ? ` (${indexResult.year})` : ''}</div>
+            <div>
+              TMDB: {indexResult.tmdb_matched ? 'Encontrado' : 'Sin coincidencia'} ·
+              ffprobe: {indexResult.probe_ok ? 'OK' : 'No disponible'} ·
+              Miniatura: {indexResult.preview_generated ? 'Generada' : 'No generada'}
+            </div>
+            {indexResult.metadata_sources && indexResult.metadata_sources.length > 0 && (
+              <div style={{ color: '#9ecbff' }}>
+                Fuentes: {indexResult.metadata_sources.join(', ')}
+              </div>
+            )}
+            {indexResult.warnings && indexResult.warnings.length > 0 && (
+              <ul style={{ margin: '0.25rem 0 0', paddingLeft: '1.2rem', color: '#f5c542' }}>
+                {indexResult.warnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </form>
+
+      <section className="card" style={{ display: 'grid', gap: '0.85rem' }}>
+        <h2 style={{ margin: 0 }}>Escanear catálogo R2</h2>
+        <p style={{ color: '#aaa', margin: 0, fontSize: '0.9rem' }}>
+          Recorre los archivos de video en Cloudflare R2, obtiene metadatos de TMDB, analiza pistas con ffprobe, genera miniaturas y actualiza <code>media_catalog</code>.
+        </p>
+        <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <input
+            className="input"
+            placeholder="Prefijo opcional (ej. movies/ o shows/)"
+            value={scanPrefix}
+            onChange={(e) => setScanPrefix(e.target.value)}
+            style={{ flex: 1 }}
+          />
+          <button className="btn-primary" type="button" onClick={onScanCatalog} disabled={scanning}>
+            {scanning ? 'Escaneando...' : 'Escanear catálogo R2'}
+          </button>
+        </div>
+
+        {scanError && <p style={{ color: '#ff6b6b', margin: 0 }}>{scanError}</p>}
+
+        {scanSummary && (
+          <div style={{ display: 'grid', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', gap: '1.25rem', fontSize: '0.95rem' }}>
+              <span><strong>Escaneados:</strong> {scanSummary.scanned}</span>
+              <span><strong>Indexados:</strong> {scanSummary.indexed}</span>
+              <span><strong>Fallidos:</strong> {scanSummary.failed}</span>
+            </div>
+
+            {scanSummary.items.length > 0 && (
+              <div style={{ display: 'grid', gap: '0.5rem', maxHeight: 320, overflowY: 'auto' }}>
+                {scanSummary.items.map((item) => (
+                  <div
+                    key={item.item_id}
+                    style={{ padding: '0.65rem', borderRadius: 6, background: 'rgba(255,255,255,0.04)', fontSize: '0.85rem', display: 'grid', gap: '0.2rem' }}
+                  >
+                    <div>
+                      <strong>{item.title}</strong> {item.year ? `(${item.year})` : ''} · {item.type}
+                    </div>
+                    <div style={{ color: '#999', wordBreak: 'break-all' }}>{item.key}</div>
+                    <div>
+                      TMDB: {item.tmdb_matched ? 'Sí' : 'No'} ·
+                      ffprobe: {item.probe_ok ? 'OK' : 'No'} ·
+                      Miniatura: {item.preview_generated ? 'Sí' : 'No'}
+                    </div>
+                    {item.metadata_sources && item.metadata_sources.length > 0 && (
+                      <div style={{ color: '#9ecbff' }}>Fuentes: {item.metadata_sources.join(', ')}</div>
+                    )}
+                    {item.error && <div style={{ color: '#ff6b6b' }}>Error: {item.error}</div>}
+                    {item.warnings && item.warnings.length > 0 && (
+                      <div style={{ color: '#f5c542' }}>Avisos: {item.warnings.join(' | ')}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {mediaStatus?.jellyfin_active && (
+        <section className="card" style={{ display: 'grid', gap: '0.85rem' }}>
+          <h2 style={{ margin: 0 }}>Sincronizar catálogo desde Jellyfin</h2>
+          <p style={{ color: '#aaa', margin: 0, fontSize: '0.9rem' }}>
+            Consulta la API REST de Jellyfin e importa películas y series en <code>media_catalog</code>.
+          </p>
+          <div>
+            <button
+              className="btn-primary"
+              type="button"
+              onClick={onSyncJellyfin}
+              disabled={syncingJellyfin}
+            >
+              {syncingJellyfin ? 'Sincronizando...' : 'Sincronizar catálogo desde Jellyfin'}
+            </button>
+          </div>
+
+          {jellyfinError && <p style={{ color: '#ff6b6b', margin: 0 }}>{jellyfinError}</p>}
+
+          {jellyfinSummary && (
+            <div style={{ display: 'grid', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', gap: '1.25rem', fontSize: '0.95rem' }}>
+                <span><strong>Total:</strong> {jellyfinSummary.total}</span>
+                <span><strong>Sincronizados:</strong> {jellyfinSummary.synced}</span>
+                <span><strong>Fallidos:</strong> {jellyfinSummary.failed}</span>
+              </div>
+              {jellyfinSummary.errors && jellyfinSummary.errors.length > 0 && (
+                <ul style={{ margin: 0, paddingLeft: '1.2rem', color: '#ff6b6b', fontSize: '0.85rem' }}>
+                  {jellyfinSummary.errors.map((errMsg, idx) => (
+                    <li key={idx}>{errMsg}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
     </main>
   );
 }

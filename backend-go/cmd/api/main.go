@@ -15,6 +15,7 @@ import (
 	"videotv-backend/internal/config"
 	"videotv-backend/internal/handlers"
 	"videotv-backend/internal/r2"
+	"videotv-backend/internal/scanner"
 	"videotv-backend/internal/telemetry"
 )
 
@@ -30,12 +31,27 @@ func main() {
 	}
 	defer pool.Close()
 
-	tp := telemetry.NewWorkerPool(cfg.JellyfinURL, cfg.JellyfinAPIKey, 4, 256)
+	telemetryAPIKey := ""
+	if cfg.JellyfinActive {
+		telemetryAPIKey = cfg.JellyfinAPIKey
+	}
+	tp := telemetry.NewWorkerPool(cfg.JellyfinURL, telemetryAPIKey, 4, 256)
 	tp.Start(ctx, 4)
 	defer tp.Close()
 
 	r2Client := r2.NewClient(cfg.R2AccessKey, cfg.R2SecretKey, cfg.R2Bucket, cfg.R2Endpoint)
-	api := handlers.NewAPI(pool, cfg, r2Client, tp)
+	tmdbClient := scanner.NewTMDBClient(cfg.TMDBAPIKey, cfg.TMDBLanguage)
+	omdbClient := scanner.NewOMDBClient(cfg.OMDBAPIKey)
+	metadataProvider := scanner.NewCascadeProvider(
+		scanner.NamedProvider{Name: "tmdb", Provider: tmdbClient},
+		scanner.NamedProvider{Name: "omdb", Provider: omdbClient},
+	)
+	mediaAnalyzer := scanner.NewFFmpegAnalyzer(cfg.FFprobePath, cfg.FFmpegPath)
+	catalogStore := scanner.NewPGCatalogStore(pool)
+	mediaScanner := scanner.NewService(r2Client, catalogStore, metadataProvider, mediaAnalyzer, cfg.R2PublicURL)
+	jellyfinSyncer := scanner.NewJellyfinSyncer(cfg.JellyfinURL, cfg.JellyfinAPIKey, catalogStore)
+
+	api := handlers.NewAPI(pool, cfg, r2Client, tp, mediaScanner, jellyfinSyncer)
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
@@ -67,9 +83,13 @@ func main() {
 
 			r.Route("/admin/media", func(r chi.Router) {
 				r.Use(api.RequireAdmin)
+				r.Get("/status", api.AdminMediaStatus)
 				r.Get("/catalog", api.AdminCatalog)
 				r.Delete("/catalog/{itemId}", api.DeleteCatalogItem)
 				r.Post("/presigned-upload-url", api.PresignedUploadURL)
+				r.Post("/scan", api.ScanCatalog)
+				r.Post("/index", api.IndexMediaItem)
+				r.Post("/sync-jellyfin", api.SyncJellyfin)
 			})
 		})
 	})

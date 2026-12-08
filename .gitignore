@@ -6,6 +6,8 @@ backend-go/bin/
 # Environment & local benchmark artifacts
 .env
 .env.*
+deploy/.pids/
+deploy/logs/
 benchmarks/loadtest_users.json
 benchmarks/loadtest_items.json
 
