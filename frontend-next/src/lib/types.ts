@@ -188,6 +188,7 @@ export interface AdminSeriesSummary {
   seasons_count: number;
   latest_season: number;
   next_episode: number;
+  season_next_episode?: Record<string, number>;
   is_adult: boolean;
   poster_url?: string | null;
 }

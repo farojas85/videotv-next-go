@@ -33,16 +33,17 @@ type EpisodeDTO struct {
 }
 
 type AdminSeriesSummary struct {
-	ItemID        string  `json:"jellyfin_item_id"`
-	Title         string  `json:"title"`
-	Year          *int    `json:"year,omitempty"`
-	FolderName    string  `json:"folder_name"`
-	EpisodesCount int     `json:"episodes_count"`
-	SeasonsCount  int     `json:"seasons_count"`
-	LatestSeason  int     `json:"latest_season"`
-	NextEpisode   int     `json:"next_episode"`
-	IsAdult       bool    `json:"is_adult"`
-	PosterURL     *string `json:"poster_url,omitempty"`
+	ItemID            string      `json:"jellyfin_item_id"`
+	Title             string      `json:"title"`
+	Year              *int        `json:"year,omitempty"`
+	FolderName        string      `json:"folder_name"`
+	EpisodesCount     int         `json:"episodes_count"`
+	SeasonsCount      int         `json:"seasons_count"`
+	LatestSeason      int         `json:"latest_season"`
+	NextEpisode       int         `json:"next_episode"`
+	SeasonNextEpisode map[int]int `json:"season_next_episode,omitempty"`
+	IsAdult           bool        `json:"is_adult"`
+	PosterURL         *string     `json:"poster_url,omitempty"`
 }
 
 func metadataString(m map[string]any, key string) string {
@@ -518,17 +519,23 @@ func (a *API) AdminListSeries(w http.ResponseWriter, r *http.Request) {
 			repID = eps[0].JellyfinItemID
 		}
 
+		seasonNext := make(map[int]int, len(seasons))
+		for sNum, maxEp := range seasons {
+			seasonNext[sNum] = maxEp + 1
+		}
+
 		out = append(out, AdminSeriesSummary{
-			ItemID:        repID,
-			Title:         rep.Title,
-			Year:          rep.Year,
-			FolderName:    folder,
-			EpisodesCount: len(eps),
-			SeasonsCount:  len(seasons),
-			LatestSeason:  latestSeason,
-			NextEpisode:   seasons[latestSeason] + 1,
-			IsAdult:       rep.IsAdult,
-			PosterURL:     poster,
+			ItemID:            repID,
+			Title:             rep.Title,
+			Year:              rep.Year,
+			FolderName:        folder,
+			EpisodesCount:     len(eps),
+			SeasonsCount:      len(seasons),
+			LatestSeason:      latestSeason,
+			NextEpisode:       seasons[latestSeason] + 1,
+			SeasonNextEpisode: seasonNext,
+			IsAdult:           rep.IsAdult,
+			PosterURL:         poster,
 		})
 	}
 

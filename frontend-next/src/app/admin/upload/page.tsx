@@ -231,6 +231,32 @@ export default function AdminUploadPage() {
     setEpisode(found.next_episode || 1);
   }
 
+  function onSeasonChange(rawVal: number) {
+    const nextSeason = Math.max(1, rawVal || 1);
+    setSeason(nextSeason);
+
+    let nextEp = 1;
+    if (seriesMode === 'existing' && selectedSeriesFolder) {
+      const found = availableSeries.find((s) => s.folder_name === selectedSeriesFolder);
+      if (found) {
+        const bySeason = found.season_next_episode?.[String(nextSeason)];
+        if (typeof bySeason === 'number' && bySeason > 0) {
+          nextEp = bySeason;
+        } else if (nextSeason === found.latest_season) {
+          nextEp = found.next_episode || 1;
+        } else {
+          nextEp = 1;
+        }
+      }
+    }
+    setEpisode(nextEp);
+
+    // Sync pending queue items to the newly selected season
+    setQueue((prev) =>
+      prev.map((it) => (it.status === 'done' || it.status === 'uploading' ? it : { ...it, season: nextSeason }))
+    );
+  }
+
   function addGenreChip(raw: string) {
     const clean = raw.trim();
     if (!clean) return;
@@ -1009,16 +1035,21 @@ export default function AdminUploadPage() {
               {seriesMode === 'existing' && availableSeries.length > 0 && (
                 <Select value={selectedSeriesFolder} onChange={(e) => onSelectExistingSeries(e.target.value)}>
                   <option value="">Selecciona una serie...</option>
-                  {availableSeries.map((s) => (
-                    <option key={s.folder_name} value={s.folder_name}>
-                      {s.title} {s.year ? `(${s.year})` : ''} · {s.episodes_count} cap. (sig: T{s.latest_season}·E{s.next_episode})
-                    </option>
-                  ))}
+                  {availableSeries.map((s) => {
+                    const isSelected = s.folder_name === selectedSeriesFolder;
+                    const displaySeason = isSelected ? season : s.latest_season;
+                    const displayNextEp = isSelected ? episode : s.next_episode;
+                    return (
+                      <option key={s.folder_name} value={s.folder_name}>
+                        {s.title} {s.year ? `(${s.year})` : ''} · {s.episodes_count} cap. (sig: T{displaySeason}·E{displayNextEp})
+                      </option>
+                    );
+                  })}
                 </Select>
               )}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 2fr', gap: '0.5rem' }}>
                 <Field label="Temp" htmlFor="up-season">
-                  <Input id="up-season" type="number" min={1} value={season} onChange={(e) => setSeason(Number(e.target.value))} />
+                  <Input id="up-season" type="number" min={1} value={season} onChange={(e) => onSeasonChange(Number(e.target.value))} />
                 </Field>
                 <Field label="Ep inicial" htmlFor="up-ep">
                   <Input id="up-ep" type="number" min={1} value={episode} onChange={(e) => setEpisode(Number(e.target.value))} />

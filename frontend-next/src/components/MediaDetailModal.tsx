@@ -107,7 +107,6 @@ export function MediaDetailModal({ media, inMyList, onClose, onPlay, onToggleLis
                 <Link
                   href={`/media/${media.jellyfin_item_id}`}
                   className="vtv-btn vtv-btn-ghost vtv-btn-md"
-                  onClick={onClose}
                 >
                   Ver página completa →
                 </Link>
