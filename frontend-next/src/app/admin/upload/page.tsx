@@ -98,6 +98,18 @@ function parseEpisodeFromFilename(
   };
 }
 
+const EPISODE_TOKEN_IN_TITLE_REGEX = /\b(?:S\d{1,2}E\d{1,3}|\d{1,2}x\d{1,3}|(?:cap[ií]tulo|cap|episodio|ep)\.?\s*\d{1,3})\b/i;
+
+function guessCleanSeriesTitle(filenameOrTitle: string): string {
+  const stem = filenameOrTitle.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim();
+  const cut = stem
+    .replace(/\s*(?:[-–—]\s*)?\b(?:S\d{1,2}E\d{1,3}|\d{1,2}x\d{1,3}|(?:cap[ií]tulo|cap|episodio|ep)\.?\s*\d{1,3})\b.*$/i, '')
+    .replace(/\s+\d{2,3}\s*[-–—].*$/, '')
+    .replace(/\(\d{4}\)$/, '')
+    .trim();
+  return cut || stem;
+}
+
 const ALLOWED_VIDEO_EXTS = new Set(['mp4', 'mkv', 'webm', 'mov', 'avi', 'srt', 'vtt']);
 const ALLOWED_POSTER_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp']);
 const MAX_VIDEO_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB
@@ -187,6 +199,12 @@ export default function AdminUploadPage() {
   const [savingEdit, setSavingEdit] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<MediaItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Series manager (merge / rename + TMDB enrich)
+  const [selectedMergeFolders, setSelectedMergeFolders] = useState<string[]>([]);
+  const [mergeModalOpen, setMergeModalOpen] = useState(false);
+  const [mergeForm, setMergeForm] = useState({ targetTitle: '', targetYear: 0, enrichTMDB: true });
+  const [mergingSeries, setMergingSeries] = useState(false);
 
   const loadCatalog = useCallback(async () => {
     setLoadingCatalog(true);
@@ -333,7 +351,7 @@ export default function AdminUploadPage() {
 
     if (valid.length > 0) {
       if (!title.trim()) {
-        const guess = valid[0].file.name.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim();
+        const guess = guessCleanSeriesTitle(valid[0].file.name);
         setTitle(guess);
       }
       setQueue((prev) => [...prev, ...valid]);
@@ -626,6 +644,62 @@ export default function AdminUploadPage() {
       setDeleting(false);
     }
   }
+
+  function toggleSeriesForMerge(folderName: string) {
+    setSelectedMergeFolders((prev) =>
+      prev.includes(folderName) ? prev.filter((f) => f !== folderName) : [...prev, folderName]
+    );
+  }
+
+  function openMergeModal(folders: string[]) {
+    if (folders.length === 0) return;
+    setSelectedMergeFolders(folders);
+    const firstSeries = availableSeries.find((s) => s.folder_name === folders[0]);
+    const cleaned = guessCleanSeriesTitle(firstSeries?.title || folders[0]);
+    setMergeForm({
+      targetTitle: cleaned,
+      targetYear: firstSeries?.year || 0,
+      enrichTMDB: true,
+    });
+    setMergeModalOpen(true);
+  }
+
+  async function submitMergeSeries(e: FormEvent) {
+    e.preventDefault();
+    if (!mergeForm.targetTitle.trim() || selectedMergeFolders.length === 0) return;
+    setMergingSeries(true);
+    try {
+      const res = await apiFetch<{ message?: string; tmdb_matched?: boolean }>('/api/admin/media/series/merge', {
+        method: 'POST',
+        body: JSON.stringify({
+          source_folders: selectedMergeFolders,
+          target_title: mergeForm.targetTitle.trim(),
+          target_year: Number(mergeForm.targetYear) || 0,
+          enrich_tmdb: mergeForm.enrichTMDB,
+        }),
+      });
+      toast.success(
+        `${res.message || 'Series unificadas'}${res.tmdb_matched ? ' · Portada y sinopsis actualizadas con TMDB' : ''}`
+      );
+      setMergeModalOpen(false);
+      setSelectedMergeFolders([]);
+      await loadCatalog();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudieron unificar las series');
+    } finally {
+      setMergingSeries(false);
+    }
+  }
+
+  const titleHasEpisodeToken = type === 'show' && EPISODE_TOKEN_IN_TITLE_REGEX.test(title);
+  const similarExistingSeries =
+    type === 'show' && seriesMode === 'new' && title.trim().length >= 3
+      ? availableSeries.find((s) => {
+          const a = guessCleanSeriesTitle(s.title).toLowerCase();
+          const b = guessCleanSeriesTitle(title).toLowerCase();
+          return a === b || a.includes(b) || b.includes(a);
+        })
+      : undefined;
 
   const filteredCatalog = catalogItems.filter((item) => {
     if (catalogFilter === 'adult' && !item.is_adult) return false;
@@ -1063,6 +1137,67 @@ export default function AdminUploadPage() {
 
           <Field label="Título" htmlFor="up-title">
             <Input id="up-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="ej. Interestelar" required />
+            {titleHasEpisodeToken && (
+              <div
+                style={{
+                  marginTop: '0.35rem',
+                  padding: '0.5rem 0.7rem',
+                  borderRadius: 8,
+                  background: 'var(--vtv-amber-dim)',
+                  border: '1px solid rgba(245, 158, 11, 0.4)',
+                  fontSize: '0.8rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span style={{ color: 'var(--vtv-amber-bright)' }}>
+                  El título incluye número de capítulo. Usa solo el nombre base de la serie para no duplicarla.
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setTitle(guessCleanSeriesTitle(title))}
+                >
+                  Limpiar a &ldquo;{guessCleanSeriesTitle(title)}&rdquo;
+                </Button>
+              </div>
+            )}
+            {similarExistingSeries && (
+              <div
+                style={{
+                  marginTop: '0.35rem',
+                  padding: '0.5rem 0.7rem',
+                  borderRadius: 8,
+                  background: 'var(--vtv-teal-dim)',
+                  border: '1px solid rgba(20, 184, 166, 0.4)',
+                  fontSize: '0.8rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span style={{ color: 'var(--vtv-teal-bright)' }}>
+                  Ya existe una serie similar: <strong>{similarExistingSeries.title}</strong> ({similarExistingSeries.episodes_count} cap.)
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="teal"
+                  onClick={() => {
+                    setSeriesMode('existing');
+                    onSelectExistingSeries(similarExistingSeries.folder_name);
+                  }}
+                >
+                  Usar serie existente
+                </Button>
+              </div>
+            )}
           </Field>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.6rem' }}>
@@ -1174,6 +1309,80 @@ export default function AdminUploadPage() {
           </Button>
         </Card>
       </form>
+
+      {/* Series Manager: Merge duplicate series / Rename / Re-enrich TMDB */}
+      {availableSeries.length > 0 && (
+        <Card style={{ display: 'grid', gap: '0.9rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+            <div>
+              <h2 style={{ margin: '0 0 0.2rem', fontSize: '1.15rem' }}>Gestor de Series ({availableSeries.length})</h2>
+              <p style={{ margin: 0, color: 'var(--vtv-text-muted)', fontSize: '0.85rem' }}>
+                Marca 2 o más series duplicadas para <strong>unificarlas en una sola</strong> (con todas sus temporadas) o renombra una serie y actualiza su portada desde TMDB sin mover archivos en R2.
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={selectedMergeFolders.length < 2}
+              onClick={() => openMergeModal(selectedMergeFolders)}
+            >
+              Unificar seleccionadas ({selectedMergeFolders.length})
+            </Button>
+          </div>
+
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            {availableSeries.map((s) => {
+              const checked = selectedMergeFolders.includes(s.folder_name);
+              return (
+                <div
+                  key={s.folder_name}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.75rem',
+                    padding: '0.72rem 0.9rem',
+                    borderRadius: 10,
+                    background: checked ? 'var(--vtv-amber-dim)' : 'rgba(7, 11, 20, 0.65)',
+                    border: checked ? '1px solid var(--vtv-amber)' : '1px solid var(--vtv-border)',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', cursor: 'pointer', flex: 1, minWidth: 220 }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleSeriesForMerge(s.folder_name)}
+                    />
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: '0.94rem', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <span>{s.title}</span>
+                        {s.year && <Badge tone="slate">{s.year}</Badge>}
+                        <Badge tone="teal">
+                          {s.seasons_count} {s.seasons_count === 1 ? 'temp.' : 'temps.'} · {s.episodes_count} cap.
+                        </Badge>
+                      </div>
+                      <div className="font-mono" style={{ fontSize: '0.75rem', color: 'var(--vtv-text-muted)', marginTop: 2 }}>
+                        Carpeta: {s.folder_name}
+                      </div>
+                    </div>
+                  </label>
+
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => openMergeModal([s.folder_name])}
+                  >
+                    Renombrar / TMDB
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
 
       {/* R2 Bucket Scanner */}
       <Card style={{ display: 'grid', gap: '0.85rem' }}>
@@ -1386,6 +1595,68 @@ export default function AdminUploadPage() {
             </Button>
           </div>
         </div>
+      </Modal>
+
+      {/* Merge / Rename Series Modal */}
+      <Modal
+        open={mergeModalOpen}
+        onClose={() => setMergeModalOpen(false)}
+        title={selectedMergeFolders.length > 1 ? `Unificar ${selectedMergeFolders.length} series en una` : 'Renombrar serie y actualizar TMDB'}
+        maxWidth={500}
+      >
+        <form onSubmit={submitMergeSeries} style={{ padding: '1.25rem 1.4rem', display: 'grid', gap: '0.95rem' }}>
+          <div style={{ fontSize: '0.84rem', color: 'var(--vtv-text-muted)' }}>
+            Series incluidas:
+            <ul style={{ margin: '0.35rem 0 0', paddingLeft: '1.2rem', color: 'var(--vtv-text-secondary)' }}>
+              {selectedMergeFolders.map((f) => (
+                <li key={f}>{f}</li>
+              ))}
+            </ul>
+          </div>
+
+          <Field
+            label="Nombre oficial final de la serie"
+            htmlFor="merge-title"
+            hint="Ej: The Mask: The Animated Series (sin 1x01 ni nombre de capítulo)"
+          >
+            <Input
+              id="merge-title"
+              value={mergeForm.targetTitle}
+              onChange={(e) => setMergeForm({ ...mergeForm, targetTitle: e.target.value })}
+              required
+            />
+          </Field>
+
+          <Field label="Año de estreno (opcional, ayuda a TMDB)" htmlFor="merge-year" hint="Ej: 1995 para The Mask">
+            <Input
+              id="merge-year"
+              type="number"
+              min={1900}
+              max={2100}
+              value={mergeForm.targetYear || ''}
+              onChange={(e) => setMergeForm({ ...mergeForm, targetYear: Number(e.target.value) || 0 })}
+              placeholder="1995"
+            />
+          </Field>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer', fontSize: '0.9rem' }}>
+            <input
+              type="checkbox"
+              checked={mergeForm.enrichTMDB}
+              onChange={(e) => setMergeForm({ ...mergeForm, enrichTMDB: e.target.checked })}
+            />
+            <span>Buscar sinopsis, géneros y portada oficial en TMDB</span>
+          </label>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.55rem' }}>
+            <Button type="button" variant="secondary" onClick={() => setMergeModalOpen(false)}>
+              Cancelar
+            </Button>
+            <Button type="submit" loading={mergingSeries}>
+              {selectedMergeFolders.length > 1 ? 'Unificar series' : 'Guardar y actualizar'}
+            </Button>
+          </div>
+        </form>
       </Modal>
     </AdminShell>
   );

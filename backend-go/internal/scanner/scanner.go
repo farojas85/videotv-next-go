@@ -100,14 +100,16 @@ func (s *PGCatalogStore) UpsertMedia(ctx context.Context, item CatalogRecord) er
 		`INSERT INTO media_catalog (jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata, synced_at, created_at, updated_at)
 		 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::jsonb, NOW(), NOW(), NOW())
 		 ON CONFLICT (jellyfin_item_id) DO UPDATE SET
-		   title = EXCLUDED.title,
+		   title = CASE WHEN COALESCE((media_catalog.metadata->>'SeriesFolderLocked')::boolean, false) THEN media_catalog.title ELSE EXCLUDED.title END,
 		   overview = COALESCE(EXCLUDED.overview, media_catalog.overview),
 		   year = COALESCE(EXCLUDED.year, media_catalog.year),
 		   rating = COALESCE(EXCLUDED.rating, media_catalog.rating),
 		   genres = CASE WHEN jsonb_array_length(EXCLUDED.genres) > 0 THEN EXCLUDED.genres ELSE media_catalog.genres END,
 		   type = EXCLUDED.type,
 		   is_adult = EXCLUDED.is_adult,
-		   metadata = COALESCE(media_catalog.metadata, '{}'::jsonb) || EXCLUDED.metadata,
+		   metadata = CASE WHEN COALESCE((media_catalog.metadata->>'SeriesFolderLocked')::boolean, false)
+		     THEN COALESCE(media_catalog.metadata, '{}'::jsonb) || (EXCLUDED.metadata - 'SeriesFolder')
+		     ELSE COALESCE(media_catalog.metadata, '{}'::jsonb) || EXCLUDED.metadata END,
 		   synced_at = NOW(),
 		   updated_at = NOW()`,
 		item.ItemID, item.Title, overview, year, rating, string(genresJSON), item.Type, item.IsAdult, string(metaJSON),
@@ -175,6 +177,13 @@ func NewService(storage Storage, store CatalogStore, tmdb MetadataProvider, anal
 
 func (s *Service) IsStorageConfigured() bool {
 	return s != nil && s.storage != nil && s.storage.IsConfigured()
+}
+
+func (s *Service) LookupSeriesMetadata(ctx context.Context, title string, year int) (*TMDBMetadata, error) {
+	if s == nil || s.tmdb == nil {
+		return nil, nil
+	}
+	return s.tmdb.Lookup(ctx, "Series", strings.TrimSpace(title), year)
 }
 
 func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (*ScanItemResult, error) {

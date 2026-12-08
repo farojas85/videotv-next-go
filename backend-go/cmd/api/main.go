@@ -93,6 +93,7 @@ func main() {
 				r.Get("/status", api.AdminMediaStatus)
 				r.Get("/catalog", api.AdminCatalog)
 				r.Get("/series", api.AdminListSeries)
+				r.Post("/series/merge", api.AdminMergeOrRenameSeries)
 				r.Patch("/catalog/{itemId}", api.UpdateCatalogItem)
 				r.Delete("/catalog/{itemId}", api.DeleteCatalogItem)
 				r.Post("/presigned-upload-url", api.PresignedUploadURL)

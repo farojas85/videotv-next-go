@@ -548,3 +548,203 @@ func (a *API) AdminListSeries(w http.ResponseWriter, r *http.Request) {
 		"data":   out,
 	})
 }
+
+// AdminMergeOrRenameSeries handles POST /api/admin/media/series/merge
+// Unifies one or more series folders/titles into a single canonical series (without moving R2 files)
+// and optionally re-enriches overview, genres, rating, and artwork from TMDB/OMDb.
+func (a *API) AdminMergeOrRenameSeries(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SourceFolders []string `json:"source_folders"`
+		TargetTitle   string   `json:"target_title"`
+		TargetYear    int      `json:"target_year"`
+		EnrichTMDB    *bool    `json:"enrich_tmdb"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "JSON inválido."})
+		return
+	}
+
+	targetTitle := strings.TrimSpace(body.TargetTitle)
+	if targetTitle == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El nombre final de la serie es obligatorio."})
+		return
+	}
+	if len(body.SourceFolders) == 0 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Selecciona al menos una serie para unificar o renombrar."})
+		return
+	}
+
+	sourceSet := make(map[string]bool, len(body.SourceFolders))
+	for _, sf := range body.SourceFolders {
+		clean := strings.ToLower(strings.TrimSpace(sf))
+		if clean != "" {
+			sourceSet[clean] = true
+		}
+	}
+
+	targetFolder := r2.SanitizeSegment(targetTitle)
+	if body.TargetYear > 0 {
+		targetFolder = fmt.Sprintf("%s (%d)", targetFolder, body.TargetYear)
+	}
+
+	// Optional metadata enrichment from TMDB/OMDb for the clean series title
+	enrich := true
+	if body.EnrichTMDB != nil {
+		enrich = *body.EnrichTMDB
+	}
+	var enrichedMeta *scanner.TMDBMetadata
+	if enrich && a.scanner != nil {
+		if m, err := a.scanner.LookupSeriesMetadata(r.Context(), targetTitle, body.TargetYear); err == nil && m != nil {
+			enrichedMeta = m
+		}
+	}
+
+	rows, err := a.db.Query(r.Context(),
+		`SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata
+		 FROM media_catalog
+		 WHERE type = 'Series'`,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Error al consultar series."})
+		return
+	}
+
+	type rowUpdate struct {
+		id       string
+		overview *string
+		year     *int
+		rating   *string
+		genres   []string
+		meta     map[string]any
+	}
+	updates := []rowUpdate{}
+
+	for rows.Next() {
+		var it MediaItem
+		var gRaw, mRaw []byte
+		if scanErr := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &mRaw); scanErr != nil {
+			continue
+		}
+		_ = json.Unmarshal(gRaw, &it.Genres)
+		_ = json.Unmarshal(mRaw, &it.Metadata)
+
+		folder := extractSeriesFolder(it)
+		fallbackFolder := it.Title
+		if it.Year != nil && *it.Year > 0 {
+			fallbackFolder = fmt.Sprintf("%s (%d)", it.Title, *it.Year)
+		}
+
+		if !sourceSet[strings.ToLower(folder)] &&
+			!sourceSet[strings.ToLower(fallbackFolder)] &&
+			!sourceSet[strings.ToLower(strings.TrimSpace(it.Title))] {
+			continue
+		}
+
+		if it.Metadata == nil {
+			it.Metadata = map[string]any{}
+		}
+		it.Metadata["SeriesFolder"] = targetFolder
+		it.Metadata["SeriesFolderLocked"] = true
+
+		// Preserve parsed episode info if missing so season/episode ordering stays intact
+		info := extractEpisodeInfo(it)
+		if info.Season > 0 {
+			it.Metadata["Season"] = info.Season
+		}
+		if info.Episode > 0 {
+			it.Metadata["Episode"] = info.Episode
+		}
+		if info.EpisodeTitle != "" {
+			it.Metadata["EpisodeTitle"] = info.EpisodeTitle
+		}
+
+		ov := it.Overview
+		yr := it.Year
+		rt := it.Rating
+		gs := it.Genres
+		if body.TargetYear > 0 {
+			y := body.TargetYear
+			yr = &y
+		}
+
+		if enrichedMeta != nil {
+			if enrichedMeta.Overview != "" {
+				v := enrichedMeta.Overview
+				ov = &v
+			}
+			if enrichedMeta.Rating != "" {
+				v := enrichedMeta.Rating
+				rt = &v
+			}
+			if len(enrichedMeta.Genres) > 0 {
+				gs = enrichedMeta.Genres
+			}
+			if enrichedMeta.Year > 0 && body.TargetYear <= 0 {
+				y := enrichedMeta.Year
+				yr = &y
+			}
+			if enrichedMeta.PrimaryImageURL != "" {
+				it.Metadata["PrimaryImageUrl"] = enrichedMeta.PrimaryImageURL
+			}
+			if enrichedMeta.BackdropImageURL != "" {
+				it.Metadata["BackdropImageUrl"] = enrichedMeta.BackdropImageURL
+			}
+			if enrichedMeta.TMDBID > 0 {
+				it.Metadata["TmdbId"] = enrichedMeta.TMDBID
+			}
+			if enrichedMeta.VoteAverage > 0 {
+				it.Metadata["VoteAverage"] = enrichedMeta.VoteAverage
+			}
+		}
+
+		updates = append(updates, rowUpdate{
+			id:       it.JellyfinItemID,
+			overview: ov,
+			year:     yr,
+			rating:   rt,
+			genres:   gs,
+			meta:     it.Metadata,
+		})
+	}
+	rows.Close()
+
+	if len(updates) == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "No se encontraron capítulos que coincidan con las series seleccionadas."})
+		return
+	}
+
+	tx, err := a.db.Begin(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Error iniciando transacción."})
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	for _, u := range updates {
+		gJSON, _ := json.Marshal(u.genres)
+		mJSON, _ := json.Marshal(u.meta)
+		if _, err := tx.Exec(r.Context(),
+			`UPDATE media_catalog
+			 SET title = $1, overview = $2, year = $3, rating = $4, genres = $5::jsonb, metadata = $6::jsonb, updated_at = NOW()
+			 WHERE jellyfin_item_id = $7`,
+			targetTitle, u.overview, u.year, u.rating, string(gJSON), string(mJSON), u.id,
+		); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Error actualizando capítulos de la serie."})
+			return
+		}
+	}
+
+	if err := tx.Commit(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Error confirmando cambios."})
+		return
+	}
+
+	a.invalidateCatalogCache()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":           "success",
+		"message":          fmt.Sprintf("Se unificaron %d capítulos bajo \"%s\".", len(updates), targetTitle),
+		"updated_episodes": len(updates),
+		"target_folder":    targetFolder,
+		"tmdb_matched":     enrichedMeta != nil,
+	})
+}
