@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, FormEvent } from 'react';
 import Link from 'next/link';
 import { apiFetch } from '@/lib/api';
-import type { AdminCatalogResponse, MediaItem } from '@/lib/types';
+import type { AdminCatalogResponse, AdminSeriesResponse, AdminSeriesSummary, MediaItem } from '@/lib/types';
 
 interface AdminMediaStatus {
   jellyfin_active: boolean;
@@ -72,18 +72,36 @@ export default function AdminUploadPage() {
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogBusyId, setCatalogBusyId] = useState<string | null>(null);
   const [catalogMessage, setCatalogMessage] = useState('');
+  const [availableSeries, setAvailableSeries] = useState<AdminSeriesSummary[]>([]);
+  const [seriesMode, setSeriesMode] = useState<'existing' | 'new'>('new');
+  const [selectedSeriesFolder, setSelectedSeriesFolder] = useState('');
 
   const loadCatalog = useCallback(async () => {
     try {
-      const res = await apiFetch<AdminCatalogResponse>('/api/admin/media/catalog');
-      setCatalogItems(res.data ?? []);
-      if (res.counts) {
-        setCatalogCounts(res.counts);
+      const [catRes, serRes] = await Promise.all([
+        apiFetch<AdminCatalogResponse>('/api/admin/media/catalog'),
+        apiFetch<AdminSeriesResponse>('/api/admin/media/series').catch(() => ({ status: 'ok', data: [] })),
+      ]);
+      setCatalogItems(catRes.data ?? []);
+      if (catRes.counts) {
+        setCatalogCounts(catRes.counts);
       }
+      const seriesList = serRes.data ?? [];
+      setAvailableSeries(seriesList);
     } catch {
       // Non-fatal
     }
   }, []);
+
+  function onSelectExistingSeries(folderName: string) {
+    setSelectedSeriesFolder(folderName);
+    const found = availableSeries.find((s) => s.folder_name === folderName);
+    if (!found) return;
+    setTitle(found.title);
+    if (found.year) setYear(found.year);
+    setSeason(found.latest_season || 1);
+    setEpisode(found.next_episode || 1);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -279,11 +297,76 @@ export default function AdminUploadPage() {
       </div>
 
       <form onSubmit={onSubmit} className="card" style={{ display: 'grid', gap: '0.85rem' }}>
-        <select className="input" value={type} onChange={(e) => setType(e.target.value as 'movie' | 'show' | 'adult')}>
+        <select
+          className="input"
+          value={type}
+          onChange={(e) => {
+            const next = e.target.value as 'movie' | 'show' | 'adult';
+            setType(next);
+            if (next === 'show' && availableSeries.length > 0 && seriesMode === 'existing' && !selectedSeriesFolder) {
+              onSelectExistingSeries(availableSeries[0].folder_name);
+            }
+          }}
+        >
           <option value="movie">Película (movies/)</option>
           <option value="show">Serie (shows/)</option>
           <option value="adult">Adultos +18 (adult/)</option>
         </select>
+
+        {type === 'show' && (
+          <div style={{ display: 'grid', gap: '0.55rem', padding: '0.75rem', borderRadius: 8, background: 'rgba(255,255,255,0.03)', border: '1px solid #333' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '0.85rem', color: '#ccc', fontWeight: 600 }}>
+                {seriesMode === 'existing' ? `Serie existente (${availableSeries.length})` : 'Nueva serie'}
+              </span>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                {availableSeries.length > 0 && (
+                  <button
+                    type="button"
+                    className={seriesMode === 'existing' ? 'btn-primary' : 'btn-secondary'}
+                    style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+                    onClick={() => {
+                      setSeriesMode('existing');
+                      if (availableSeries[0]) onSelectExistingSeries(selectedSeriesFolder || availableSeries[0].folder_name);
+                    }}
+                  >
+                    Usar serie existente
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={seriesMode === 'new' ? 'btn-primary' : 'btn-secondary'}
+                  style={{ padding: '0.3rem 0.65rem', fontSize: '0.78rem' }}
+                  onClick={() => {
+                    setSeriesMode('new');
+                    setSelectedSeriesFolder('');
+                    setTitle('');
+                    setSeason(1);
+                    setEpisode(1);
+                  }}
+                >
+                  + Nueva serie
+                </button>
+              </div>
+            </div>
+
+            {seriesMode === 'existing' && availableSeries.length > 0 && (
+              <select
+                className="input"
+                value={selectedSeriesFolder}
+                onChange={(e) => onSelectExistingSeries(e.target.value)}
+              >
+                <option value="">Selecciona una serie...</option>
+                {availableSeries.map((s) => (
+                  <option key={s.folder_name} value={s.folder_name}>
+                    {s.title} {s.year ? `(${s.year})` : ''} · {s.episodes_count} {s.episodes_count === 1 ? 'capítulo' : 'capítulos'} (sig: T{s.latest_season}·E{s.next_episode})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
+
         <input className="input" placeholder="Título" value={title} onChange={(e) => setTitle(e.target.value)} required />
         <input className="input" type="number" value={year} onChange={(e) => setYear(Number(e.target.value))} required />
         <textarea
@@ -457,6 +540,14 @@ export default function AdminUploadPage() {
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                       <strong>{item.title}</strong>
+                      {item.type === 'Series' && (item.season || item.episode) ? (
+                        <span className="badge badge-blue">
+                          T{item.season || 1}·E{item.episode || 1}
+                        </span>
+                      ) : null}
+                      {item.type === 'Series' && item.episode_title && (
+                        <span style={{ color: '#ddd', fontSize: '0.84rem' }}>— {item.episode_title}</span>
+                      )}
                       {item.year && <span style={{ color: '#aaa', fontSize: '0.82rem' }}>({item.year})</span>}
                       <span className={`badge ${item.is_adult ? 'badge-red' : item.type === 'Series' ? 'badge-blue' : 'badge-dark'}`}>
                         {item.is_adult ? 'ADULTOS +18' : item.type === 'Series' ? 'SERIE' : 'PELÍCULA'}

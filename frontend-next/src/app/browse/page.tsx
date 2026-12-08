@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
-import type { HomeResponse, MediaItem } from '@/lib/types';
+import type { EpisodeItem, HomeResponse, MediaItem } from '@/lib/types';
 import { Navbar, type BrowseCategory } from '@/components/Navbar';
 import { MediaCarouselRow } from '@/components/MediaCarouselRow';
 import { MediaDetailModal } from '@/components/MediaDetailModal';
@@ -63,7 +63,11 @@ export default function BrowsePage() {
     setHome(updated);
   }
 
-  function playMedia(item: MediaItem) {
+  function playMedia(item: MediaItem, episode?: EpisodeItem) {
+    if (episode && episode.jellyfin_item_id) {
+      router.push(`/watch/${item.jellyfin_item_id}?episode_id=${episode.jellyfin_item_id}`);
+      return;
+    }
     router.push(`/watch/${item.jellyfin_item_id}`);
   }
 

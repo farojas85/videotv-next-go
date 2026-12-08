@@ -138,7 +138,12 @@ export function MediaCarouselRow({
                     {media.title}
                   </div>
                   <div style={{ fontSize: '0.76rem', color: '#999', marginTop: 2 }}>
-                    {media.year ?? '—'} · {(media.genres || []).slice(0, 2).join(', ')}
+                    {media.year ?? '—'}
+                    {media.type === 'Series' && media.episodes_count && media.episodes_count > 0
+                      ? ` · ${media.episodes_count} ${media.episodes_count === 1 ? 'capítulo' : 'capítulos'}`
+                      : media.genres?.length
+                        ? ` · ${media.genres.slice(0, 2).join(', ')}`
+                        : ''}
                   </div>
                 </div>
               </div>

@@ -438,6 +438,9 @@ func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (
 	if fileSize > 0 {
 		metadata["FileSize"] = fileSize
 	}
+	if parsed.SeriesFolder != "" {
+		metadata["SeriesFolder"] = parsed.SeriesFolder
+	}
 	if season > 0 {
 		metadata["Season"] = season
 	}

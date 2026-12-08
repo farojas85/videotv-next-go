@@ -26,8 +26,11 @@ var (
 
 	parenYearRegex    = regexp.MustCompile(`^(.*?)\s*\(((?:19|20)\d{2})\)\s*$`)
 	looseYearRegex    = regexp.MustCompile(`(?:^|[\s._(\-])((?:19|20)\d{2})(?:$|[\s._)\-])`)
-	seasonEpRegex     = regexp.MustCompile(`(?i)\bS(\d{1,2})E(\d{1,2})\b`)
-	seasonFolderRegex = regexp.MustCompile(`(?i)^season\s*(\d{1,2})$`)
+	seasonEpRegex     = regexp.MustCompile(`(?i)\bS(\d{1,2})E(\d{1,3})\b`)
+	altSeasonEpRegex  = regexp.MustCompile(`(?i)\b(\d{1,2})x(\d{1,3})\b`)
+	epWordRegex       = regexp.MustCompile(`(?i)\b(?:cap[ií]tulo|cap|episodio|ep)\.?\s*(\d{1,3})\b`)
+	leadingNumRegex   = regexp.MustCompile(`^(\d{1,3})(?:[\s.\-_]+(.*))?$`)
+	seasonFolderRegex = regexp.MustCompile(`(?i)^(?:season|temporada|temp|t)\s*(\d{1,2})$`)
 	subLangRegex      = regexp.MustCompile(`\.([a-zA-Z]{2,3}(?:-[a-zA-Z]{2})?)$`)
 	multiSpaceRegex   = regexp.MustCompile(`\s+`)
 )
@@ -37,6 +40,7 @@ type ParsedMedia struct {
 	Key          string
 	MediaType    string
 	IsAdult      bool
+	SeriesFolder string
 	Title        string
 	Year         int
 	Season       int
@@ -115,6 +119,7 @@ func ParseKey(key string) ParsedMedia {
 	if len(parts) >= 2 && (strings.EqualFold(parts[0], "shows") || strings.EqualFold(parts[0], "series") || strings.EqualFold(parts[0], "tv")) {
 		pm.MediaType = "Series"
 		if len(parts) >= 3 {
+			pm.SeriesFolder = strings.TrimSpace(parts[1])
 			pm.Title, pm.Year = parseTitleAndYear(parts[1])
 		}
 		if len(parts) >= 4 {
@@ -122,7 +127,10 @@ func ParseKey(key string) ParsedMedia {
 				pm.Season, _ = strconv.Atoi(sm[1])
 			}
 		}
-		parseEpisodeStem(stem, &pm)
+		parseEpisodeStem(stem, &pm, true)
+		if pm.Season == 0 && pm.Episode > 0 {
+			pm.Season = 1
+		}
 		if pm.Title == "" {
 			pm.Title, _ = parseTitleAndYear(stem)
 		}
@@ -130,9 +138,9 @@ func ParseKey(key string) ParsedMedia {
 	}
 
 	// Loose filename fallback.
-	if seasonEpRegex.MatchString(stem) {
+	if seasonEpRegex.MatchString(stem) || altSeasonEpRegex.MatchString(stem) {
 		pm.MediaType = "Series"
-		parseEpisodeStem(stem, &pm)
+		parseEpisodeStem(stem, &pm, false)
 		return pm
 	}
 
@@ -141,40 +149,68 @@ func ParseKey(key string) ParsedMedia {
 	return pm
 }
 
-func parseEpisodeStem(stem string, pm *ParsedMedia) {
+func parseEpisodeStem(stem string, pm *ParsedMedia, inShowFolder bool) {
 	loc := seasonEpRegex.FindStringSubmatchIndex(stem)
 	if loc == nil {
-		if pm.Title == "" {
-			pm.Title, pm.Year = parseTitleAndYear(stem)
+		loc = altSeasonEpRegex.FindStringSubmatchIndex(stem)
+	}
+	if loc != nil {
+		if s, err := strconv.Atoi(stem[loc[2]:loc[3]]); err == nil {
+			pm.Season = s
+		}
+		if e, err := strconv.Atoi(stem[loc[4]:loc[5]]); err == nil {
+			pm.Episode = e
+		}
+
+		before := strings.TrimSpace(strings.TrimRight(stem[:loc[0]], " -._"))
+		after := strings.TrimSpace(strings.TrimLeft(stem[loc[1]:], " -._"))
+
+		if pm.Title == "" && before != "" {
+			t, y := parseTitleAndYear(before)
+			pm.Title = t
+			if pm.Year == 0 && y > 0 {
+				pm.Year = y
+			}
+		}
+
+		if after != "" {
+			if strings.Contains(stem, " - ") {
+				pm.EpisodeTitle = cleanTitle(after)
+			} else if !isQualityOnly(after) {
+				pm.EpisodeTitle = cleanTitle(after)
+			}
 		}
 		return
 	}
 
-	if s, err := strconv.Atoi(stem[loc[2]:loc[3]]); err == nil {
-		pm.Season = s
-	}
-	if e, err := strconv.Atoi(stem[loc[4]:loc[5]]); err == nil {
-		pm.Episode = e
-	}
-
-	before := strings.TrimSpace(strings.TrimRight(stem[:loc[0]], " -._"))
-	after := strings.TrimSpace(strings.TrimLeft(stem[loc[1]:], " -._"))
-
-	if pm.Title == "" && before != "" {
-		t, y := parseTitleAndYear(before)
-		pm.Title = t
-		if pm.Year == 0 && y > 0 {
-			pm.Year = y
+	if inShowFolder {
+		if m := epWordRegex.FindStringSubmatchIndex(stem); m != nil {
+			if e, err := strconv.Atoi(stem[m[2]:m[3]]); err == nil {
+				pm.Episode = e
+			}
+			after := strings.TrimSpace(strings.TrimLeft(stem[m[1]:], " -._:"))
+			if after != "" && !isQualityOnly(after) {
+				pm.EpisodeTitle = cleanTitle(after)
+			}
+			return
+		}
+		if m := leadingNumRegex.FindStringSubmatch(strings.TrimSpace(stem)); m != nil {
+			if e, err := strconv.Atoi(m[1]); err == nil && e > 0 {
+				pm.Episode = e
+			}
+			after := strings.TrimSpace(m[2])
+			if after != "" && !isQualityOnly(after) {
+				pm.EpisodeTitle = cleanTitle(after)
+			}
+			return
+		}
+		if pm.EpisodeTitle == "" && strings.TrimSpace(stem) != "" {
+			pm.EpisodeTitle = cleanTitle(stem)
 		}
 	}
 
-	if after != "" {
-		// Strip trailing quality/release tokens only if the after part looks dot-delimited without spaces.
-		if strings.Contains(stem, " - ") {
-			pm.EpisodeTitle = cleanTitle(after)
-		} else if !isQualityOnly(after) {
-			pm.EpisodeTitle = cleanTitle(after)
-		}
+	if pm.Title == "" {
+		pm.Title, pm.Year = parseTitleAndYear(stem)
 	}
 }
 

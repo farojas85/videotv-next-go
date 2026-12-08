@@ -30,8 +30,35 @@ export interface MediaItem {
   genres: string[];
   type: 'Movie' | 'Series' | string;
   is_adult?: boolean;
+  episodes_count?: number;
+  seasons_count?: number;
+  season?: number;
+  episode?: number;
+  episode_title?: string;
   primary_image_url?: string | null;
   backdrop_image_url?: string | null;
+}
+
+export interface EpisodeItem {
+  jellyfin_item_id: string;
+  title: string;
+  series_title: string;
+  season: number;
+  episode: number;
+  overview?: string | null;
+  duration_seconds?: number;
+  runtime_ticks?: number;
+  r2_key: string;
+  thumbnail_url?: string | null;
+}
+
+export interface SeriesEpisodesResponse {
+  status: string;
+  data: {
+    series_id: string;
+    title: string;
+    episodes: EpisodeItem[];
+  };
 }
 
 export interface HomeResponse {
@@ -60,6 +87,10 @@ export interface StreamResponse {
   status: string;
   data: {
     media: MediaItem;
+    playable_item_id?: string;
+    active_episode?: EpisodeItem | null;
+    episodes?: EpisodeItem[];
+    next_episode?: EpisodeItem | null;
     stream: {
       direct_stream_url: string;
       fallback_hls_url?: string | null;
@@ -106,4 +137,22 @@ export interface AdminCatalogResponse {
     total: number;
   };
   data: MediaItem[];
+}
+
+export interface AdminSeriesSummary {
+  jellyfin_item_id: string;
+  title: string;
+  year?: number | null;
+  folder_name: string;
+  episodes_count: number;
+  seasons_count: number;
+  latest_season: number;
+  next_episode: number;
+  is_adult: boolean;
+  poster_url?: string | null;
+}
+
+export interface AdminSeriesResponse {
+  status: string;
+  data: AdminSeriesSummary[];
 }

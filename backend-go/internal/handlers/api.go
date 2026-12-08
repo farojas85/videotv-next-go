@@ -42,6 +42,11 @@ type MediaItem struct {
 	Genres           []string       `json:"genres"`
 	Type             string         `json:"type"`
 	IsAdult          bool           `json:"is_adult"`
+	EpisodesCount    int            `json:"episodes_count,omitempty"`
+	SeasonsCount     int            `json:"seasons_count,omitempty"`
+	Season           int            `json:"season,omitempty"`
+	Episode          int            `json:"episode,omitempty"`
+	EpisodeTitle     string         `json:"episode_title,omitempty"`
 	PrimaryImageURL  *string        `json:"primary_image_url,omitempty"`
 	BackdropImageURL *string        `json:"backdrop_image_url,omitempty"`
 	Metadata         map[string]any `json:"metadata,omitempty"`
@@ -511,11 +516,11 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 		allowedTypes = append(allowedTypes, "Series")
 	}
 
-	queryStandard := func(extraWhere, orderBy string, limit int) ([]MediaItem, error) {
+	queryStandard := func(extraWhere, orderBy string, fetchLimit, maxResults int) ([]MediaItem, error) {
 		if len(allowedTypes) == 0 {
 			return []MediaItem{}, nil
 		}
-		sql := `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl'
+		sql := `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl', metadata
 		        FROM media_catalog
 		        WHERE is_adult = FALSE AND type = ANY($1)`
 		args := []any{allowedTypes}
@@ -526,7 +531,7 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 		if extraWhere != "" {
 			sql += " AND " + extraWhere
 		}
-		sql += " ORDER BY " + orderBy + " LIMIT " + itoa(limit)
+		sql += " ORDER BY " + orderBy + " LIMIT " + itoa(fetchLimit)
 
 		rows, err := a.db.Query(ctx, sql, args...)
 		if err != nil {
@@ -536,23 +541,28 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 		items := []MediaItem{}
 		for rows.Next() {
 			var it MediaItem
-			var gRaw []byte
-			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+			var gRaw, mRaw []byte
+			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL, &mRaw); err == nil {
 				_ = json.Unmarshal(gRaw, &it.Genres)
+				_ = json.Unmarshal(mRaw, &it.Metadata)
 				items = append(items, it)
 			}
 		}
-		return items, nil
+		collapsed := collapseSeriesCatalog(items)
+		if maxResults > 0 && len(collapsed) > maxResults {
+			collapsed = collapsed[:maxResults]
+		}
+		return collapsed, nil
 	}
 
-	queryAdult := func(limit int) ([]MediaItem, error) {
+	queryAdult := func(fetchLimit, maxResults int) ([]MediaItem, error) {
 		if !perms.Adult || isKids {
 			return []MediaItem{}, nil
 		}
-		sql := `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl'
+		sql := `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl', metadata
 		        FROM media_catalog
 		        WHERE is_adult = TRUE
-		        ORDER BY synced_at DESC LIMIT ` + itoa(limit)
+		        ORDER BY synced_at DESC LIMIT ` + itoa(fetchLimit)
 		rows, err := a.db.Query(ctx, sql)
 		if err != nil {
 			return nil, err
@@ -561,21 +571,26 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 		items := []MediaItem{}
 		for rows.Next() {
 			var it MediaItem
-			var gRaw []byte
-			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+			var gRaw, mRaw []byte
+			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL, &mRaw); err == nil {
 				_ = json.Unmarshal(gRaw, &it.Genres)
+				_ = json.Unmarshal(mRaw, &it.Metadata)
 				items = append(items, it)
 			}
 		}
-		return items, nil
+		collapsed := collapseSeriesCatalog(items)
+		if maxResults > 0 && len(collapsed) > maxResults {
+			collapsed = collapsed[:maxResults]
+		}
+		return collapsed, nil
 	}
 
-	featured, err := queryStandard("", "synced_at DESC", 5)
+	featured, err := queryStandard("", "synced_at DESC", 200, 5)
 	if err != nil {
 		return globalCatalogCache{}, err
 	}
 
-	adultItems, _ := queryAdult(40)
+	adultItems, _ := queryAdult(500, 40)
 	if len(featured) == 0 && len(adultItems) > 0 {
 		limit := len(adultItems)
 		if limit > 5 {
@@ -586,17 +601,17 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 
 	movies := []MediaItem{}
 	if perms.Movies {
-		movies, _ = queryStandard("type = 'Movie'", "year DESC NULLS LAST, synced_at DESC", 40)
+		movies, _ = queryStandard("type = 'Movie'", "year DESC NULLS LAST, synced_at DESC", 100, 40)
 	}
 	series := []MediaItem{}
 	if perms.Series {
-		series, _ = queryStandard("type = 'Series'", "year DESC NULLS LAST, synced_at DESC", 40)
+		series, _ = queryStandard("type = 'Series'", "year DESC NULLS LAST, synced_at DESC", 1000, 40)
 	}
 
 	genresList := []string{"Acción", "Animación", "Comedia", "Drama", "Ciencia Ficción"}
 	byGenre := []map[string]any{}
 	for _, gname := range genresList {
-		items, _ := queryStandard("genres @> '\""+gname+"\"'::jsonb", "year DESC NULLS LAST, synced_at DESC", 12)
+		items, _ := queryStandard("genres @> '\""+gname+"\"'::jsonb", "year DESC NULLS LAST, synced_at DESC", 200, 12)
 		if len(items) > 0 {
 			byGenre = append(byGenre, map[string]any{"genre": gname, "items": items})
 		}
@@ -728,8 +743,50 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Direct Cloudflare R2 Presigned GET URL (4h TTL, never exposes JELLYFIN_API_KEY)
+	var episodes []EpisodeDTO
+	var activeEpisode *EpisodeDTO
+	var nextEpisode *EpisodeDTO
+	playableItemID := itemID
 	mediaPath, _ := it.Metadata["Path"].(string)
+
+	if it.Type == "Series" {
+		if eps, epsErr := a.fetchSeriesEpisodesForItem(r.Context(), it); epsErr == nil && len(eps) > 0 {
+			episodes = eps
+			requestedEpID := strings.TrimSpace(r.URL.Query().Get("episode_id"))
+			activeIdx := -1
+			if requestedEpID != "" {
+				for idx := range episodes {
+					if episodes[idx].JellyfinItemID == requestedEpID {
+						activeIdx = idx
+						break
+					}
+				}
+			}
+			if activeIdx == -1 {
+				for idx := range episodes {
+					if episodes[idx].JellyfinItemID == itemID {
+						activeIdx = idx
+						break
+					}
+				}
+			}
+			if activeIdx == -1 {
+				activeIdx = 0
+			}
+			epCopy := episodes[activeIdx]
+			activeEpisode = &epCopy
+			playableItemID = epCopy.JellyfinItemID
+			if epCopy.R2Key != "" {
+				mediaPath = epCopy.R2Key
+			}
+			if activeIdx+1 < len(episodes) {
+				nextCopy := episodes[activeIdx+1]
+				nextEpisode = &nextCopy
+			}
+		}
+	}
+
+	// Direct Cloudflare R2 Presigned GET URL (4h TTL, never exposes JELLYFIN_API_KEY)
 	if mediaPath == "" {
 		mediaPath = "movies/" + it.Title + "/" + it.Title + ".mp4"
 	}
@@ -744,12 +801,12 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	var pct float64
 	_ = a.db.QueryRow(r.Context(),
 		`SELECT position_seconds, percentage FROM watch_history WHERE profile_id = $1 AND jellyfin_item_id = $2`,
-		profileID, itemID,
+		profileID, playableItemID,
 	).Scan(&posSec, &pct)
 
 	fallbackHLS, _ := it.Metadata["DemoHlsUrl"].(string)
 	if fallbackHLS == "" && a.cfg.JellyfinActive && a.cfg.JellyfinURL != "" && a.cfg.JellyfinAPIKey != "" {
-		fallbackHLS = strings.TrimRight(a.cfg.JellyfinURL, "/") + "/Videos/" + itemID + "/master.m3u8?MediaSourceId=" + itemID + "&api_key=" + a.cfg.JellyfinAPIKey
+		fallbackHLS = strings.TrimRight(a.cfg.JellyfinURL, "/") + "/Videos/" + playableItemID + "/master.m3u8?MediaSourceId=" + playableItemID + "&api_key=" + a.cfg.JellyfinAPIKey
 	}
 	var fallbackHLSVal any = it.Metadata["DemoHlsUrl"]
 	if fallbackHLS != "" {
@@ -770,8 +827,12 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "success",
 		"data": map[string]any{
-			"media":  it,
-			"stream": streamPayload,
+			"media":            it,
+			"playable_item_id": playableItemID,
+			"active_episode":   activeEpisode,
+			"episodes":         episodes,
+			"next_episode":     nextEpisode,
+			"stream":           streamPayload,
 			"progress": map[string]any{
 				"position_seconds": posSec,
 				"percentage":       pct,
@@ -939,7 +1000,7 @@ func (a *API) PresignedUploadURL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(r.Context(), `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl' FROM media_catalog ORDER BY synced_at DESC LIMIT 500`)
+	rows, err := a.db.Query(r.Context(), `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl', metadata FROM media_catalog ORDER BY synced_at DESC LIMIT 500`)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "DB error."})
 		return
@@ -950,9 +1011,17 @@ func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
 	var moviesCount, seriesCount, adultCount int
 	for rows.Next() {
 		var it MediaItem
-		var gRaw []byte
-		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+		var gRaw, mRaw []byte
+		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL, &mRaw); err == nil {
 			_ = json.Unmarshal(gRaw, &it.Genres)
+			_ = json.Unmarshal(mRaw, &it.Metadata)
+			if it.Type == "Series" {
+				info := extractEpisodeInfo(it)
+				it.Season = info.Season
+				it.Episode = info.Episode
+				it.EpisodeTitle = info.EpisodeTitle
+			}
+			it.Metadata = nil
 			items = append(items, it)
 			if it.IsAdult {
 				adultCount++

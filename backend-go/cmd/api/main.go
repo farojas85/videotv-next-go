@@ -82,6 +82,7 @@ func main() {
 
 			r.Get("/home", api.Home)
 			r.Get("/stream/home", api.Home)
+			r.Get("/stream/{itemId}/episodes", api.SeriesEpisodes)
 			r.Get("/stream/{itemId}", api.ShowStream)
 			r.Post("/progress", api.UpdateProgress)
 
@@ -89,6 +90,7 @@ func main() {
 				r.Use(api.RequireAdmin)
 				r.Get("/status", api.AdminMediaStatus)
 				r.Get("/catalog", api.AdminCatalog)
+				r.Get("/series", api.AdminListSeries)
 				r.Patch("/catalog/{itemId}", api.UpdateCatalogItem)
 				r.Delete("/catalog/{itemId}", api.DeleteCatalogItem)
 				r.Post("/presigned-upload-url", api.PresignedUploadURL)
