@@ -132,6 +132,10 @@ func mergeMetadata(dst, src *TMDBMetadata) bool {
 		dst.VoteAverage = src.VoteAverage
 		contributed = true
 	}
+	if dst.RuntimeMinutes == 0 && src.RuntimeMinutes > 0 {
+		dst.RuntimeMinutes = src.RuntimeMinutes
+		contributed = true
+	}
 	return contributed
 }
 

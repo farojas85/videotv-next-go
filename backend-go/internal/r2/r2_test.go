@@ -33,6 +33,14 @@ func TestBuildMediaKey_SanitizationAndAllowlist(t *testing.T) {
 		t.Fatalf("unexpected adult key: %s", adultKey)
 	}
 
+	noYearKey, _, err := BuildMediaKey("movie", "Saving Private Ryan", 0, 0, 0, "", "ryan.mp4", "")
+	if err != nil {
+		t.Fatalf("unexpected no-year error: %v", err)
+	}
+	if noYearKey != "movies/Saving Private Ryan/Saving Private Ryan.mp4" {
+		t.Fatalf("unexpected no-year key: %s", noYearKey)
+	}
+
 	posterKey, posterMime, err := BuildPosterKey("Inception", 2010, "cover.webp")
 	if err != nil {
 		t.Fatalf("unexpected poster error: %v", err)

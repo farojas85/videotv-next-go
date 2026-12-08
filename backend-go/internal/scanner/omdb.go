@@ -47,6 +47,7 @@ type omdbResponse struct {
 	Title      string `json:"Title"`
 	Year       string `json:"Year"`
 	Rated      string `json:"Rated"`
+	Runtime    string `json:"Runtime"`
 	Genre      string `json:"Genre"`
 	Plot       string `json:"Plot"`
 	Poster     string `json:"Poster"`
@@ -120,6 +121,8 @@ func (c *OMDBClient) Lookup(ctx context.Context, mediaType, title string, year i
 		resolvedYear = year
 	}
 
+	runtimeMin := parseOMDBRuntimeMinutes(cleanOMDBValue(data.Runtime))
+
 	return &TMDBMetadata{
 		Source:          "omdb",
 		IMDbID:          cleanOMDBValue(data.IMDbID),
@@ -128,9 +131,25 @@ func (c *OMDBClient) Lookup(ctx context.Context, mediaType, title string, year i
 		Year:            resolvedYear,
 		Rating:          cleanOMDBValue(data.Rated),
 		VoteAverage:     voteAverage,
+		RuntimeMinutes:  runtimeMin,
 		Genres:          genres,
 		PrimaryImageURL: cleanOMDBValue(data.Poster),
 	}, nil
+}
+
+func parseOMDBRuntimeMinutes(raw string) int {
+	if raw == "" {
+		return 0
+	}
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(fields[0]))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func cleanOMDBValue(raw string) string {

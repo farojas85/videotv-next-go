@@ -37,6 +37,78 @@ interface ScanSummary {
   items: ScanItemResult[];
 }
 
+interface LookupMetadataData {
+  tmdb_id?: number;
+  imdb_id?: string;
+  source?: string;
+  sources?: string[];
+  title?: string;
+  overview?: string;
+  year?: number;
+  rating?: string;
+  vote_average?: number;
+  runtime_minutes?: number;
+  genres?: string[];
+  primary_image_url?: string;
+  backdrop_image_url?: string;
+}
+
+interface LookupMetadataResponse {
+  status: string;
+  matched: boolean;
+  message?: string;
+  data: LookupMetadataData | null;
+}
+
+const PRESET_RATINGS = ['G', 'PG', 'PG-13', 'R', 'TV-MA', '+18'];
+
+function extractYearFromFilename(filename: string): string {
+  const stem = filename.replace(/\.[^.]+$/, '');
+  const parenMatch = stem.match(/[(\[]((?:19|20)\d{2})[)\]]/);
+  if (parenMatch) return parenMatch[1];
+  const sepMatch = stem.match(/(?:^|[\s._\-])((?:19|20)\d{2})(?:$|[\s._\-])/);
+  return sepMatch ? sepMatch[1] : '';
+}
+
+function readLocalVideoDurationMinutes(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (!['mp4', 'webm', 'mov', 'mkv', 'avi'].includes(ext)) {
+      resolve(0);
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+
+    let settled = false;
+    const finish = (mins: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(objectUrl);
+      resolve(mins);
+    };
+
+    const timer = window.setTimeout(() => finish(0), 4000);
+    video.onloadedmetadata = () => {
+      const sec = video.duration;
+      if (Number.isFinite(sec) && sec > 0) {
+        finish(Math.max(1, Math.round(sec / 60)));
+      } else {
+        finish(0);
+      }
+    };
+    video.onerror = () => finish(0);
+    video.src = objectUrl;
+  });
+}
+
 interface QueueFileItem {
   id: string;
   file: File;
@@ -146,15 +218,21 @@ export default function AdminUploadPage() {
   // Metadata form state
   const [type, setType] = useState<'movie' | 'show' | 'adult'>('movie');
   const [title, setTitle] = useState('');
-  const [year, setYear] = useState(2026);
+  const [year, setYear] = useState('');
   const [durationMin, setDurationMin] = useState('');
-  const [rating, setRating] = useState('PG-13');
+  const [rating, setRating] = useState('');
   const [overview, setOverview] = useState('');
-  const [genres, setGenres] = useState<string[]>(['Acción']);
+  const [genres, setGenres] = useState<string[]>([]);
   const [genreDraft, setGenreDraft] = useState('');
   const [season, setSeason] = useState(1);
   const [episode, setEpisode] = useState(1);
   const [episodeTitle, setEpisodeTitle] = useState('');
+
+  // Live TMDB + local video metadata detection state
+  const [tmdbPosterPreview, setTmdbPosterPreview] = useState('');
+  const [tmdbLookupLoading, setTmdbLookupLoading] = useState(false);
+  const [tmdbLookupInfo, setTmdbLookupInfo] = useState('');
+  const [localDurationDetected, setLocalDurationDetected] = useState(false);
 
   // Poster upload state
   const [posterFile, setPosterFile] = useState<File | null>(null);
@@ -244,10 +322,96 @@ export default function AdminUploadPage() {
     const found = availableSeries.find((s) => s.folder_name === folderName);
     if (!found) return;
     setTitle(found.title);
-    if (found.year) setYear(found.year);
+    setYear(found.year ? String(found.year) : '');
     setSeason(found.latest_season || 1);
     setEpisode(found.next_episode || 1);
+    if (found.poster_url) {
+      setTmdbPosterPreview(found.poster_url);
+    }
   }
+
+  const runTMDBLookup = useCallback(
+    async (
+      rawTitle: string,
+      rawYear: string,
+      targetType: 'movie' | 'show' | 'adult',
+      opts?: { silent?: boolean; forceOverwrite?: boolean }
+    ) => {
+      const cleanTitle = (targetType === 'show' ? guessCleanSeriesTitle(rawTitle) : rawTitle).trim();
+      if (!cleanTitle) {
+        if (!opts?.silent) toast.info('Escribe un título primero para buscar en TMDB.');
+        return;
+      }
+      if (targetType === 'adult') {
+        if (!opts?.silent) toast.info('El autocompletado de TMDB aplica solo a Películas y Series.');
+        return;
+      }
+
+      setTmdbLookupLoading(true);
+      try {
+        const params = new URLSearchParams({
+          type: targetType,
+          title: cleanTitle,
+        });
+        const yNum = Number(rawYear);
+        if (yNum >= 1900 && yNum <= 2100) {
+          params.set('year', String(yNum));
+        }
+        const res = await apiFetch<LookupMetadataResponse>(`/api/admin/media/lookup?${params.toString()}`);
+        if (!res.matched || !res.data) {
+          setTmdbLookupInfo('');
+          if (!opts?.silent) {
+            toast.info(res.message || 'No se encontraron coincidencias en TMDB para este título.');
+          }
+          return;
+        }
+
+        const d = res.data;
+        const overwrite = Boolean(opts?.forceOverwrite);
+
+        if (overwrite && d.title) {
+          setTitle(d.title);
+        }
+        if (d.year && d.year > 0) {
+          setYear((prev) => (overwrite || !prev.trim() ? String(d.year) : prev));
+        }
+        if (d.runtime_minutes && d.runtime_minutes > 0) {
+          setDurationMin((prev) => (overwrite || !prev.trim() ? String(d.runtime_minutes) : prev));
+        }
+        if (d.rating) {
+          setRating((prev) => (overwrite || !prev.trim() ? d.rating || '' : prev));
+        }
+        if (d.overview) {
+          setOverview((prev) => (overwrite || !prev.trim() ? d.overview || '' : prev));
+        }
+        if (d.genres && d.genres.length > 0) {
+          setGenres((prev) => (overwrite || prev.length === 0 ? d.genres || [] : prev));
+        }
+        const previewImg = d.primary_image_url || d.backdrop_image_url || '';
+        if (previewImg) {
+          setTmdbPosterPreview(previewImg);
+        }
+
+        const summaryParts = [
+          d.title || cleanTitle,
+          d.year ? `(${d.year})` : '',
+          d.runtime_minutes ? `· ${d.runtime_minutes} min` : '',
+        ].filter(Boolean);
+        setTmdbLookupInfo(`TMDB: ${summaryParts.join(' ')}`);
+
+        if (!opts?.silent) {
+          toast.success(`Metadatos completados desde TMDB: ${d.title || cleanTitle}`);
+        }
+      } catch (err) {
+        if (!opts?.silent) {
+          toast.error(err instanceof Error ? err.message : 'Error consultando TMDB');
+        }
+      } finally {
+        setTmdbLookupLoading(false);
+      }
+    },
+    [toast]
+  );
 
   function onSeasonChange(rawVal: number) {
     const nextSeason = Math.max(1, rawVal || 1);
@@ -350,11 +514,35 @@ export default function AdminUploadPage() {
     }
 
     if (valid.length > 0) {
-      if (!title.trim()) {
-        const guess = guessCleanSeriesTitle(valid[0].file.name);
-        setTitle(guess);
+      const firstFile = valid[0].file;
+      let resolvedTitle = title.trim();
+      let resolvedYear = year.trim();
+
+      if (!resolvedTitle) {
+        resolvedTitle = guessCleanSeriesTitle(firstFile.name);
+        setTitle(resolvedTitle);
+      }
+      if (!resolvedYear) {
+        const detectedYear = extractYearFromFilename(firstFile.name);
+        if (detectedYear) {
+          resolvedYear = detectedYear;
+          setYear(detectedYear);
+        }
       }
       setQueue((prev) => [...prev, ...valid]);
+
+      // 1. Instant local duration extraction from the video file (0 bytes uploaded)
+      void readLocalVideoDurationMinutes(firstFile).then((mins) => {
+        if (mins > 0) {
+          setDurationMin(String(mins));
+          setLocalDurationDetected(true);
+        }
+      });
+
+      // 2. Live TMDB metadata auto-fill (movie or new series)
+      if (type !== 'adult' && (type === 'movie' || seriesMode === 'new') && resolvedTitle) {
+        void runTMDBLookup(resolvedTitle, resolvedYear, type, { silent: true });
+      }
     }
   }
 
@@ -415,7 +603,7 @@ export default function AdminUploadPage() {
       headers: Record<string, string>;
     }>('/api/admin/media/presigned-poster-url', {
       method: 'POST',
-      body: JSON.stringify({ title: title.trim() || 'poster', year, filename: posterFile.name }),
+      body: JSON.stringify({ title: title.trim() || 'poster', year: Number(year) || 0, filename: posterFile.name }),
     });
     const putRes = await fetch(presign.upload_url, {
       method: 'PUT',
@@ -433,6 +621,7 @@ export default function AdminUploadPage() {
     posterMeta: { posterKey: string; posterUrl: string }
   ) {
     const baseTitle = title.trim() || item.file.name.replace(/\.[^.]+$/, '');
+    const parsedYear = Number(year) || 0;
     const epSeason = type === 'show' ? Math.max(1, item.season || season || 1) : 0;
     const epNumber = type === 'show' ? Math.max(1, item.episode || episode || 1) : 0;
     const epTitle = type === 'show' ? (item.episodeTitle || episodeTitle || '').trim() : '';
@@ -449,7 +638,7 @@ export default function AdminUploadPage() {
         body: JSON.stringify({
           type,
           title: baseTitle,
-          year,
+          year: parsedYear,
           filename: item.file.name,
           season: epSeason,
           episode: epNumber,
@@ -486,7 +675,7 @@ export default function AdminUploadPage() {
           type,
           is_adult: type === 'adult',
           title: baseTitle,
-          year,
+          year: parsedYear,
           rating: type === 'adult' ? '+18' : rating.trim(),
           duration_seconds: durSecs,
           poster_key: posterMeta.posterKey || undefined,
@@ -1009,17 +1198,22 @@ export default function AdminUploadPage() {
 
           {/* Live Catalog Card Preview */}
           <Card style={{ display: 'grid', gap: '0.85rem' }}>
-            <h2 style={{ margin: 0, fontSize: '1.05rem' }}>Vista previa en el catálogo</h2>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+              <h2 style={{ margin: 0, fontSize: '1.05rem' }}>Vista previa en el catálogo</h2>
+              {tmdbPosterPreview && !posterPreview && <Badge tone="teal">Portada TMDB</Badge>}
+            </div>
             <div style={{ display: 'flex', justifyContent: 'center' }}>
               <div className="vtv-media-card" style={{ width: 290, cursor: 'default', transform: 'none' }}>
                 <div className="vtv-media-thumb">
                   <Image
                     src={
                       posterPreview ||
+                      tmdbPosterPreview ||
                       'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=640&q=80'
                     }
                     alt={title || 'Vista previa'}
                     fill
+                    unoptimized={Boolean(tmdbPosterPreview && !posterPreview)}
                     style={{ objectFit: 'cover' }}
                   />
                   <Badge
@@ -1039,9 +1233,9 @@ export default function AdminUploadPage() {
                     {title || 'Título de tu película o serie'}
                   </div>
                   <div style={{ fontSize: '0.78rem', color: 'var(--vtv-text-muted)', marginTop: 4 }}>
-                    {year}
+                    {year || 'Año auto'}
                     {durationMin ? ` · ${durationMin} min` : ''}
-                    {genres.length > 0 ? ` · ${genres.slice(0, 2).join(', ')}` : ''}
+                    {genres.length > 0 ? ` · ${genres.slice(0, 2).join(', ')}` : ' · Géneros auto'}
                   </div>
                 </div>
               </div>
@@ -1136,7 +1330,35 @@ export default function AdminUploadPage() {
           )}
 
           <Field label="Título" htmlFor="up-title">
-            <Input id="up-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="ej. Interestelar" required />
+            <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+              <Input
+                id="up-title"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="ej. Rescatando al Soldado Ryan"
+                required
+                style={{ flex: 1 }}
+              />
+              {type !== 'adult' && (
+                <Button
+                  type="button"
+                  variant="teal"
+                  size="sm"
+                  loading={tmdbLookupLoading}
+                  disabled={!title.trim()}
+                  onClick={() => runTMDBLookup(title, year, type, { silent: false, forceOverwrite: true })}
+                  title="Buscar año, duración, sinopsis, géneros y portada en TMDB"
+                  style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                >
+                  ✨ Autocompletar TMDB
+                </Button>
+              )}
+            </div>
+            {tmdbLookupInfo && (
+              <div style={{ marginTop: '0.3rem', fontSize: '0.78rem', color: 'var(--vtv-teal-bright)' }}>
+                ✓ {tmdbLookupInfo}
+              </div>
+            )}
             {titleHasEpisodeToken && (
               <div
                 style={{
@@ -1202,13 +1424,38 @@ export default function AdminUploadPage() {
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.6rem' }}>
             <Field label="Año" htmlFor="up-year">
-              <Input id="up-year" type="number" min={1900} max={2100} value={year} onChange={(e) => setYear(Number(e.target.value))} required />
+              <Input
+                id="up-year"
+                type="number"
+                min={1900}
+                max={2100}
+                placeholder="Auto (TMDB)"
+                value={year}
+                onChange={(e) => setYear(e.target.value)}
+              />
             </Field>
-            <Field label="Duración (min)" htmlFor="up-dur">
-              <Input id="up-dur" type="number" min={1} placeholder="120" value={durationMin} onChange={(e) => setDurationMin(e.target.value)} />
+            <Field
+              label={localDurationDetected ? 'Duración (min · auto)' : 'Duración (min)'}
+              htmlFor="up-dur"
+            >
+              <Input
+                id="up-dur"
+                type="number"
+                min={1}
+                placeholder="Auto"
+                value={durationMin}
+                onChange={(e) => {
+                  setDurationMin(e.target.value);
+                  setLocalDurationDetected(false);
+                }}
+              />
             </Field>
             <Field label="Clasificación" htmlFor="up-rating">
               <Select id="up-rating" value={type === 'adult' ? '+18' : rating} onChange={(e) => setRating(e.target.value)}>
+                <option value="">Automático (TMDB)</option>
+                {rating && !PRESET_RATINGS.includes(rating) && (
+                  <option value={rating}>{rating} (TMDB)</option>
+                )}
                 <option value="G">G (Kids)</option>
                 <option value="PG">PG (Kids)</option>
                 <option value="PG-13">PG-13</option>
@@ -1220,11 +1467,14 @@ export default function AdminUploadPage() {
           </div>
 
           <Field label="Descripción / Sinopsis" htmlFor="up-overview">
-            <Textarea id="up-overview" rows={3} value={overview} onChange={(e) => setOverview(e.target.value)} placeholder="Sinopsis opcional (si queda vacía se completa con TMDB)..." />
+            <Textarea id="up-overview" rows={3} value={overview} onChange={(e) => setOverview(e.target.value)} placeholder="Sinopsis opcional (si queda vacía se completa automáticamente con TMDB)..." />
           </Field>
 
           {/* Genre Chips */}
-          <Field label="Géneros (chips)">
+          <Field
+            label="Géneros (chips)"
+            hint={genres.length === 0 ? 'Si lo dejas vacío, TMDB asignará los géneros reales automáticamente.' : undefined}
+          >
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.35rem' }}>
               {genres.map((g) => (
                 <button

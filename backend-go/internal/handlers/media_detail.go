@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -233,5 +234,70 @@ func (a *API) MediaDetail(w http.ResponseWriter, r *http.Request) {
 			},
 			"similar": similar,
 		},
+	})
+}
+
+// AdminLookupMetadata handles GET /api/admin/media/lookup?type=movie|show&title=...&year=...
+// Allows the Admin Upload Studio to auto-fill title, year, duration, rating, genres, synopsis,
+// and poster preview from TMDB/OMDb before uploading the file.
+func (a *API) AdminLookupMetadata(w http.ResponseWriter, r *http.Request) {
+	if a.scanner == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "success",
+			"matched": false,
+			"message": "Scanner de metadatos no inicializado.",
+			"data":    nil,
+		})
+		return
+	}
+
+	title := strings.TrimSpace(r.URL.Query().Get("title"))
+	if title == "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"status":  "error",
+			"message": "El título es obligatorio para buscar metadatos.",
+		})
+		return
+	}
+
+	mediaType := strings.TrimSpace(r.URL.Query().Get("type"))
+	if mediaType == "" {
+		mediaType = "movie"
+	}
+
+	var year int
+	if rawYear := strings.TrimSpace(r.URL.Query().Get("year")); rawYear != "" {
+		if parsed, err := strconv.Atoi(rawYear); err == nil && parsed >= 1900 && parsed <= 2100 {
+			year = parsed
+		}
+	}
+
+	lookupCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	meta, err := a.scanner.LookupMetadata(lookupCtx, mediaType, title, year)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "success",
+			"matched": false,
+			"message": err.Error(),
+			"data":    nil,
+		})
+		return
+	}
+	if meta == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "success",
+			"matched": false,
+			"message": "No se encontraron coincidencias en TMDB/OMDb para este título.",
+			"data":    nil,
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"matched": true,
+		"data":    meta,
 	})
 }

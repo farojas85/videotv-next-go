@@ -99,7 +99,10 @@ func BuildMediaKey(mediaType, title string, year int, season, episode int, episo
 		subSuffix = "." + strings.ToLower(subtitleLang)
 	}
 
-	folder := fmt.Sprintf("%s (%d)", safeTitle, year)
+	folder := safeTitle
+	if year > 0 {
+		folder = fmt.Sprintf("%s (%d)", safeTitle, year)
+	}
 	if strings.EqualFold(mediaType, "adult") {
 		return fmt.Sprintf("adult/%s/%s%s.%s", folder, folder, subSuffix, ext), mime, nil
 	}

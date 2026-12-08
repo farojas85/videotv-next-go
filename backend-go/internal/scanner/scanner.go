@@ -179,11 +179,19 @@ func (s *Service) IsStorageConfigured() bool {
 	return s != nil && s.storage != nil && s.storage.IsConfigured()
 }
 
-func (s *Service) LookupSeriesMetadata(ctx context.Context, title string, year int) (*TMDBMetadata, error) {
+func (s *Service) LookupMetadata(ctx context.Context, mediaType, title string, year int) (*TMDBMetadata, error) {
 	if s == nil || s.tmdb == nil {
 		return nil, nil
 	}
-	return s.tmdb.Lookup(ctx, "Series", strings.TrimSpace(title), year)
+	normType := normalizeMediaType(mediaType)
+	if normType == "" {
+		normType = "Movie"
+	}
+	return s.tmdb.Lookup(ctx, normType, strings.TrimSpace(title), year)
+}
+
+func (s *Service) LookupSeriesMetadata(ctx context.Context, title string, year int) (*TMDBMetadata, error) {
+	return s.LookupMetadata(ctx, "Series", title, year)
 }
 
 func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (*ScanItemResult, error) {
@@ -356,6 +364,11 @@ func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (
 		}
 		if tmdbMeta.VoteAverage > 0 {
 			metadata["VoteAverage"] = tmdbMeta.VoteAverage
+		}
+		if tmdbMeta.RuntimeMinutes > 0 {
+			durSec := tmdbMeta.RuntimeMinutes * 60
+			metadata["DurationSeconds"] = durSec
+			metadata["DurationTicks"] = int64(durSec) * 10000000
 		}
 		if tmdbMeta.PrimaryImageURL != "" {
 			metadata["PrimaryImageUrl"] = tmdbMeta.PrimaryImageURL

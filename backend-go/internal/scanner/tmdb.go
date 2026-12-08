@@ -37,6 +37,7 @@ type TMDBMetadata struct {
 	Year             int      `json:"year"`
 	Rating           string   `json:"rating"`
 	VoteAverage      float64  `json:"vote_average"`
+	RuntimeMinutes   int      `json:"runtime_minutes,omitempty"`
 	Genres           []string `json:"genres"`
 	PrimaryImageURL  string   `json:"primary_image_url"`
 	BackdropImageURL string   `json:"backdrop_image_url"`
@@ -106,8 +107,10 @@ type tmdbDetailResponse struct {
 	FirstAirDate string  `json:"first_air_date"`
 	PosterPath   string  `json:"poster_path"`
 	BackdropPath string  `json:"backdrop_path"`
-	VoteAverage  float64 `json:"vote_average"`
-	Adult        bool    `json:"adult"`
+	VoteAverage    float64 `json:"vote_average"`
+	Runtime        int     `json:"runtime"`
+	EpisodeRunTime []int   `json:"episode_run_time"`
+	Adult          bool    `json:"adult"`
 	Genres       []struct {
 		ID   int    `json:"id"`
 		Name string `json:"name"`
@@ -243,6 +246,16 @@ func (c *TMDBClient) Lookup(ctx context.Context, mediaType, title string, year i
 		rating = fmt.Sprintf("%.1f", voteAvg)
 	}
 
+	runtimeMin := detail.Runtime
+	if runtimeMin <= 0 && len(detail.EpisodeRunTime) > 0 {
+		for _, rt := range detail.EpisodeRunTime {
+			if rt > 0 {
+				runtimeMin = rt
+				break
+			}
+		}
+	}
+
 	return &TMDBMetadata{
 		TMDBID:           detail.ID,
 		Source:           "tmdb",
@@ -251,6 +264,7 @@ func (c *TMDBClient) Lookup(ctx context.Context, mediaType, title string, year i
 		Year:             resolvedYear,
 		Rating:           rating,
 		VoteAverage:      voteAvg,
+		RuntimeMinutes:   runtimeMin,
 		Genres:           genres,
 		PrimaryImageURL:  primaryURL,
 		BackdropImageURL: backdropURL,

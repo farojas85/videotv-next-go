@@ -91,6 +91,7 @@ func main() {
 			r.Route("/admin/media", func(r chi.Router) {
 				r.Use(api.RequireAdmin)
 				r.Get("/status", api.AdminMediaStatus)
+				r.Get("/lookup", api.AdminLookupMetadata)
 				r.Get("/catalog", api.AdminCatalog)
 				r.Get("/series", api.AdminListSeries)
 				r.Post("/series/merge", api.AdminMergeOrRenameSeries)
