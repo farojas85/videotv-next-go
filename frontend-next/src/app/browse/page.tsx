@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
 import type { HomeResponse, MediaItem } from '@/lib/types';
-import { Navbar } from '@/components/Navbar';
+import { Navbar, type BrowseCategory } from '@/components/Navbar';
 import { MediaCarouselRow } from '@/components/MediaCarouselRow';
 import { MediaDetailModal } from '@/components/MediaDetailModal';
 
@@ -14,17 +14,29 @@ export default function BrowsePage() {
   const [error, setError] = useState('');
   const [heroIdx, setHeroIdx] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeCategory, setActiveCategory] = useState<'all' | 'movies' | 'series' | 'mylist'>('all');
+  const [activeCategory, setActiveCategory] = useState<BrowseCategory>('all');
   const [selectedMedia, setSelectedMedia] = useState<MediaItem | null>(null);
 
   useEffect(() => {
     apiFetch<HomeResponse>('/api/home')
-      .then(setHome)
+      .then((res) => {
+        setHome(res);
+      })
       .catch((err) => {
         setError(err instanceof Error ? err.message : 'Error');
         router.replace('/login');
       });
   }, [router]);
+
+  const canViewMovies = home?.catalog_permissions ? home.catalog_permissions.movies : true;
+  const canViewSeries = home?.catalog_permissions ? home.catalog_permissions.series : true;
+  const canViewAdult = Boolean(home?.catalog_permissions?.adult) && !home?.profile?.is_kids;
+
+  useEffect(() => {
+    if (activeCategory === 'adult' && !canViewAdult) setActiveCategory('all');
+    if (activeCategory === 'movies' && !canViewMovies) setActiveCategory('all');
+    if (activeCategory === 'series' && !canViewSeries) setActiveCategory('all');
+  }, [activeCategory, canViewAdult, canViewMovies, canViewSeries]);
 
   const featured = home?.data.featured ?? [];
   const heroItem = featured[heroIdx % Math.max(featured.length, 1)];
@@ -70,11 +82,14 @@ export default function BrowsePage() {
     'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1920&q=80';
 
   const heroInList = heroItem ? home.my_list_ids.includes(heroItem.jellyfin_item_id) : false;
+  const adultItems = home.data.adult ?? [];
 
   return (
     <div style={{ minHeight: '100vh', background: 'var(--videotv-bg)' }}>
       <Navbar
         profile={home.profile}
+        isAdmin={Boolean(home.is_admin)}
+        catalogPermissions={home.catalog_permissions}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         activeCategory={activeCategory}
@@ -87,7 +102,11 @@ export default function BrowsePage() {
           <div className="hero-content">
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.5rem' }}>
               <span className="badge badge-red" style={{ letterSpacing: 1 }}>
-                {heroItem.type === 'Series' ? 'SERIE DESTACADA' : 'PELÍCULA DESTACADA'}
+                {heroItem.is_adult
+                  ? 'ADULTOS +18'
+                  : heroItem.type === 'Series'
+                    ? 'SERIE DESTACADA'
+                    : 'PELÍCULA DESTACADA'}
               </span>
               {heroItem.year && <span className="badge badge-dark">{heroItem.year}</span>}
               {heroItem.rating && <span className="badge badge-dark">{heroItem.rating}</span>}
@@ -158,7 +177,7 @@ export default function BrowsePage() {
           />
         )}
 
-        {(activeCategory === 'all' || activeCategory === 'movies') && (
+        {canViewMovies && (activeCategory === 'all' || activeCategory === 'movies') && (
           <MediaCarouselRow
             title="Películas"
             entries={filterList(home.data.movies).map((media) => ({ media }))}
@@ -169,7 +188,7 @@ export default function BrowsePage() {
           />
         )}
 
-        {(activeCategory === 'all' || activeCategory === 'series') && (
+        {canViewSeries && (activeCategory === 'all' || activeCategory === 'series') && (
           <MediaCarouselRow
             title="Series"
             entries={filterList(home.data.series).map((media) => ({ media }))}
@@ -178,6 +197,23 @@ export default function BrowsePage() {
             onSelect={setSelectedMedia}
             onToggleList={toggleMyList}
           />
+        )}
+
+        {canViewAdult && (activeCategory === 'all' || activeCategory === 'adult') && (
+          <MediaCarouselRow
+            title="Catálogo Adultos (+18)"
+            entries={filterList(adultItems).map((media) => ({ media }))}
+            myListIds={home.my_list_ids}
+            onPlay={playMedia}
+            onSelect={setSelectedMedia}
+            onToggleList={toggleMyList}
+          />
+        )}
+
+        {activeCategory === 'adult' && canViewAdult && filterList(adultItems).length === 0 && (
+          <div style={{ padding: '2rem 4%', color: '#aaa' }}>
+            No hay videos en el catálogo Adultos (+18) todavía.
+          </div>
         )}
 
         {activeCategory === 'all' &&

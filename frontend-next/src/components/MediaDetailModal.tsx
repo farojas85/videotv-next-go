@@ -53,8 +53,8 @@ export function MediaDetailModal({ media, inMyList, onClose, onPlay, onToggleLis
 
         <div style={{ padding: '1.25rem 1.5rem 1.75rem', display: 'grid', gap: '0.75rem' }}>
           <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
-            <span className={`badge ${media.type === 'Series' ? 'badge-blue' : 'badge-red'}`}>
-              {media.type === 'Series' ? 'SERIE' : 'PELÍCULA'}
+            <span className={`badge ${media.is_adult ? 'badge-red' : media.type === 'Series' ? 'badge-blue' : 'badge-red'}`}>
+              {media.is_adult ? 'ADULTOS +18' : media.type === 'Series' ? 'SERIE' : 'PELÍCULA'}
             </span>
             {media.year && <span className="badge badge-dark">{media.year}</span>}
             {media.rating && <span className="badge badge-dark">{media.rating}</span>}

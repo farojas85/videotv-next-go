@@ -1,8 +1,9 @@
 'use client';
 
-import { useState, useEffect, FormEvent } from 'react';
+import { useState, useEffect, useCallback, FormEvent } from 'react';
 import Link from 'next/link';
 import { apiFetch } from '@/lib/api';
+import type { AdminCatalogResponse, MediaItem } from '@/lib/types';
 
 interface AdminMediaStatus {
   jellyfin_active: boolean;
@@ -24,6 +25,7 @@ interface ScanItemResult {
   key: string;
   title: string;
   type: string;
+  is_adult?: boolean;
   year?: number;
   tmdb_matched: boolean;
   probe_ok: boolean;
@@ -43,7 +45,7 @@ interface ScanSummary {
 export default function AdminUploadPage() {
   const [title, setTitle] = useState('');
   const [year, setYear] = useState(2026);
-  const [type, setType] = useState<'movie' | 'show'>('movie');
+  const [type, setType] = useState<'movie' | 'show' | 'adult'>('movie');
   const [overview, setOverview] = useState('');
   const [genresInput, setGenresInput] = useState('');
   const [season, setSeason] = useState(1);
@@ -64,19 +66,37 @@ export default function AdminUploadPage() {
   const [jellyfinError, setJellyfinError] = useState('');
   const [jellyfinSummary, setJellyfinSummary] = useState<JellyfinSyncSummary | null>(null);
 
+  const [catalogItems, setCatalogItems] = useState<MediaItem[]>([]);
+  const [catalogCounts, setCatalogCounts] = useState({ movies: 0, series: 0, adult: 0, total: 0 });
+  const [catalogFilter, setCatalogFilter] = useState<'all' | 'movies' | 'series' | 'adult'>('all');
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogBusyId, setCatalogBusyId] = useState<string | null>(null);
+  const [catalogMessage, setCatalogMessage] = useState('');
+
+  const loadCatalog = useCallback(async () => {
+    try {
+      const res = await apiFetch<AdminCatalogResponse>('/api/admin/media/catalog');
+      setCatalogItems(res.data ?? []);
+      if (res.counts) {
+        setCatalogCounts(res.counts);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     apiFetch<AdminMediaStatus>('/api/admin/media/status')
       .then((res) => {
         if (!cancelled) setMediaStatus(res);
       })
-      .catch(() => {
-        // Ignore status fetch failure; badges simply remain hidden
-      });
+      .catch(() => {});
+    loadCatalog();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [loadCatalog]);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
@@ -121,6 +141,7 @@ export default function AdminUploadPage() {
         body: JSON.stringify({
           key: presign.target_path,
           type,
+          is_adult: type === 'adult',
           title,
           year,
           overview: overview.trim() || undefined,
@@ -132,6 +153,7 @@ export default function AdminUploadPage() {
       });
       setIndexResult(indexed);
       setStatus(`Subida e indexación completadas: ${indexed.title} (${indexed.item_id})`);
+      await loadCatalog();
     } catch (err) {
       setStatus(err instanceof Error ? err.message : 'Error al subir');
     } finally {
@@ -149,6 +171,7 @@ export default function AdminUploadPage() {
         body: JSON.stringify({ prefix: scanPrefix.trim() }),
       });
       setScanSummary(summary);
+      await loadCatalog();
     } catch (err) {
       setScanError(err instanceof Error ? err.message : 'Error al escanear catálogo R2');
     } finally {
@@ -165,12 +188,56 @@ export default function AdminUploadPage() {
         method: 'POST',
       });
       setJellyfinSummary(summary);
+      await loadCatalog();
     } catch (err) {
       setJellyfinError(err instanceof Error ? err.message : 'Error al sincronizar catálogo desde Jellyfin');
     } finally {
       setSyncingJellyfin(false);
     }
   }
+
+  async function onToggleAdult(item: MediaItem) {
+    setCatalogBusyId(item.jellyfin_item_id);
+    setCatalogMessage('');
+    try {
+      const res = await apiFetch<{ message?: string }>(`/api/admin/media/catalog/${item.jellyfin_item_id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_adult: !item.is_adult }),
+      });
+      if (res.message) setCatalogMessage(res.message);
+      await loadCatalog();
+    } catch (err) {
+      setCatalogMessage(err instanceof Error ? err.message : 'Error al actualizar categoría');
+    } finally {
+      setCatalogBusyId(null);
+    }
+  }
+
+  async function onDeleteItem(item: MediaItem) {
+    if (!confirm(`¿Eliminar "${item.title}" del catálogo de la base de datos? (El archivo en R2 no se borra)`)) {
+      return;
+    }
+    setCatalogBusyId(item.jellyfin_item_id);
+    setCatalogMessage('');
+    try {
+      await apiFetch(`/api/admin/media/catalog/${item.jellyfin_item_id}`, { method: 'DELETE' });
+      setCatalogMessage(`"${item.title}" eliminado del catálogo.`);
+      await loadCatalog();
+    } catch (err) {
+      setCatalogMessage(err instanceof Error ? err.message : 'Error al eliminar');
+    } finally {
+      setCatalogBusyId(null);
+    }
+  }
+
+  const filteredCatalog = catalogItems.filter((item) => {
+    if (catalogFilter === 'adult' && !item.is_adult) return false;
+    if (catalogFilter === 'movies' && (item.is_adult || item.type !== 'Movie')) return false;
+    if (catalogFilter === 'series' && (item.is_adult || item.type !== 'Series')) return false;
+    const q = catalogSearch.trim().toLowerCase();
+    if (q && !item.title.toLowerCase().includes(q)) return false;
+    return true;
+  });
 
   const badgeStyle = (active: boolean) => ({
     display: 'inline-flex',
@@ -186,10 +253,11 @@ export default function AdminUploadPage() {
   });
 
   return (
-    <main style={{ maxWidth: 720, margin: '0 auto', padding: '2rem', display: 'grid', gap: '1.5rem' }}>
+    <main style={{ maxWidth: 880, margin: '0 auto', padding: '2rem', display: 'grid', gap: '1.5rem' }}>
       <div style={{ display: 'grid', gap: '0.65rem' }}>
-        <div>
-          <Link href="/browse" className="btn-secondary">← Volver</Link>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+          <Link href="/browse" className="btn-secondary">← Volver al catálogo</Link>
+          <Link href="/admin/users" className="btn-primary">Gestión de Usuarios</Link>
         </div>
         <h1 style={{ margin: 0 }}>Subida directa a Cloudflare R2</h1>
         {mediaStatus && (
@@ -211,9 +279,10 @@ export default function AdminUploadPage() {
       </div>
 
       <form onSubmit={onSubmit} className="card" style={{ display: 'grid', gap: '0.85rem' }}>
-        <select className="input" value={type} onChange={(e) => setType(e.target.value as 'movie' | 'show')}>
-          <option value="movie">Película</option>
-          <option value="show">Serie</option>
+        <select className="input" value={type} onChange={(e) => setType(e.target.value as 'movie' | 'show' | 'adult')}>
+          <option value="movie">Película (movies/)</option>
+          <option value="show">Serie (shows/)</option>
+          <option value="adult">Adultos +18 (adult/)</option>
         </select>
         <input className="input" placeholder="Título" value={title} onChange={(e) => setTitle(e.target.value)} required />
         <input className="input" type="number" value={year} onChange={(e) => setYear(Number(e.target.value))} required />
@@ -246,7 +315,10 @@ export default function AdminUploadPage() {
         {indexResult && (
           <div style={{ padding: '0.75rem', borderRadius: 8, background: 'rgba(255,255,255,0.05)', fontSize: '0.9rem', display: 'grid', gap: '0.35rem' }}>
             <strong>Resultado de indexación</strong>
-            <div>ID: <code>{indexResult.item_id}</code> · {indexResult.type}{indexResult.year ? ` (${indexResult.year})` : ''}</div>
+            <div>
+              ID: <code>{indexResult.item_id}</code> · {indexResult.is_adult ? 'Adultos +18' : indexResult.type}
+              {indexResult.year ? ` (${indexResult.year})` : ''}
+            </div>
             <div>
               TMDB: {indexResult.tmdb_matched ? 'Encontrado' : 'Sin coincidencia'} ·
               ffprobe: {indexResult.probe_ok ? 'OK' : 'No disponible'} ·
@@ -271,15 +343,15 @@ export default function AdminUploadPage() {
       <section className="card" style={{ display: 'grid', gap: '0.85rem' }}>
         <h2 style={{ margin: 0 }}>Escanear catálogo R2</h2>
         <p style={{ color: '#aaa', margin: 0, fontSize: '0.9rem' }}>
-          Recorre los archivos de video en Cloudflare R2, obtiene metadatos de TMDB, analiza pistas con ffprobe, genera miniaturas y actualiza <code>media_catalog</code>.
+          Recorre <code>movies/</code>, <code>shows/</code> y <code>adult/</code> en Cloudflare R2, obtiene metadatos de TMDB, analiza pistas con ffprobe y clasifica automáticamente los videos en <code>adult/</code> como <strong>+18</strong>.
         </p>
-        <div style={{ display: 'flex', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <input
             className="input"
-            placeholder="Prefijo opcional (ej. movies/ o shows/)"
+            placeholder="Prefijo opcional (ej. movies/, shows/ o adult/)"
             value={scanPrefix}
             onChange={(e) => setScanPrefix(e.target.value)}
-            style={{ flex: 1 }}
+            style={{ flex: 1, minWidth: 220 }}
           />
           <button className="btn-primary" type="button" onClick={onScanCatalog} disabled={scanning}>
             {scanning ? 'Escaneando...' : 'Escanear catálogo R2'}
@@ -303,8 +375,9 @@ export default function AdminUploadPage() {
                     key={item.item_id}
                     style={{ padding: '0.65rem', borderRadius: 6, background: 'rgba(255,255,255,0.04)', fontSize: '0.85rem', display: 'grid', gap: '0.2rem' }}
                   >
-                    <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                       <strong>{item.title}</strong> {item.year ? `(${item.year})` : ''} · {item.type}
+                      {item.is_adult && <span className="badge badge-red">+18</span>}
                     </div>
                     <div style={{ color: '#999', wordBreak: 'break-all' }}>{item.key}</div>
                     <div>
@@ -323,6 +396,96 @@ export default function AdminUploadPage() {
                 ))}
               </div>
             )}
+          </div>
+        )}
+      </section>
+
+      <section className="card" style={{ display: 'grid', gap: '0.85rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <h2 style={{ margin: 0 }}>Catálogo indexado ({catalogCounts.total})</h2>
+          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', fontSize: '0.8rem' }}>
+            <span className="badge badge-dark">Películas: {catalogCounts.movies}</span>
+            <span className="badge badge-blue">Series: {catalogCounts.series}</span>
+            <span className="badge badge-red">Adultos +18: {catalogCounts.adult}</span>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            className="input"
+            placeholder="Filtrar por título..."
+            value={catalogSearch}
+            onChange={(e) => setCatalogSearch(e.target.value)}
+            style={{ flex: 1, minWidth: 200 }}
+          />
+          {(['all', 'movies', 'series', 'adult'] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              className={catalogFilter === tab ? 'btn-primary' : 'btn-secondary'}
+              style={{ padding: '0.45rem 0.85rem', fontSize: '0.82rem' }}
+              onClick={() => setCatalogFilter(tab)}
+            >
+              {tab === 'all' ? 'Todos' : tab === 'movies' ? 'Películas' : tab === 'series' ? 'Series' : 'Adultos +18'}
+            </button>
+          ))}
+        </div>
+
+        {catalogMessage && <p style={{ color: '#6ee7a8', margin: 0, fontSize: '0.9rem' }}>{catalogMessage}</p>}
+
+        {filteredCatalog.length === 0 ? (
+          <p style={{ color: '#999', margin: 0, fontSize: '0.9rem' }}>No hay ítems en esta vista.</p>
+        ) : (
+          <div style={{ display: 'grid', gap: '0.5rem', maxHeight: 400, overflowY: 'auto' }}>
+            {filteredCatalog.map((item) => {
+              const busy = catalogBusyId === item.jellyfin_item_id;
+              return (
+                <div
+                  key={item.jellyfin_item_id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.75rem',
+                    padding: '0.65rem 0.8rem',
+                    borderRadius: 8,
+                    background: 'rgba(255,255,255,0.04)',
+                    border: '1px solid rgba(255,255,255,0.08)',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <strong>{item.title}</strong>
+                      {item.year && <span style={{ color: '#aaa', fontSize: '0.82rem' }}>({item.year})</span>}
+                      <span className={`badge ${item.is_adult ? 'badge-red' : item.type === 'Series' ? 'badge-blue' : 'badge-dark'}`}>
+                        {item.is_adult ? 'ADULTOS +18' : item.type === 'Series' ? 'SERIE' : 'PELÍCULA'}
+                      </span>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.45rem' }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: '0.35rem 0.7rem', fontSize: '0.78rem' }}
+                      disabled={busy}
+                      onClick={() => onToggleAdult(item)}
+                    >
+                      {item.is_adult ? 'Mover a Estándar' : 'Marcar +18'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: '0.35rem 0.7rem', fontSize: '0.78rem', background: 'rgba(229,9,20,0.28)', borderColor: 'rgba(229,9,20,0.5)' }}
+                      disabled={busy}
+                      onClick={() => onDeleteItem(item)}
+                    >
+                      Eliminar
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </section>

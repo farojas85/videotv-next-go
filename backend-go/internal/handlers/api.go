@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -40,6 +41,7 @@ type MediaItem struct {
 	Rating           *string        `json:"rating"`
 	Genres           []string       `json:"genres"`
 	Type             string         `json:"type"`
+	IsAdult          bool           `json:"is_adult"`
 	PrimaryImageURL  *string        `json:"primary_image_url,omitempty"`
 	BackdropImageURL *string        `json:"backdrop_image_url,omitempty"`
 	Metadata         map[string]any `json:"metadata,omitempty"`
@@ -49,6 +51,7 @@ type globalCatalogCache struct {
 	featured []MediaItem
 	movies   []MediaItem
 	series   []MediaItem
+	adult    []MediaItem
 	genres   []map[string]any
 	expires  time.Time
 }
@@ -113,7 +116,12 @@ func (a *API) RequireAuth(next http.Handler) http.Handler {
 func (a *API) RequireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims, _ := r.Context().Value(claimsKey).(*auth.Claims)
-		if claims == nil || !claims.IsAdmin {
+		if claims == nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden."})
+			return
+		}
+		access, err := a.loadUserAccess(r.Context(), claims.UserID)
+		if err != nil || !access.IsAdmin || !access.IsActive() {
 			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden."})
 			return
 		}
@@ -138,13 +146,19 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 
 	var id, name, email, passHash, subStatus string
 	var isAdmin bool
+	var permsRaw []byte
 	err := a.db.QueryRow(r.Context(),
-		`SELECT id::text, name, email, password, subscription_status, is_admin FROM users WHERE email = $1`,
+		`SELECT id::text, name, email, password, subscription_status, is_admin, catalog_permissions FROM users WHERE LOWER(email) = LOWER($1)`,
 		strings.TrimSpace(body.Email),
-	).Scan(&id, &name, &email, &passHash, &subStatus, &isAdmin)
+	).Scan(&id, &name, &email, &passHash, &subStatus, &isAdmin, &permsRaw)
 
 	if err != nil || !auth.VerifyBcrypt(body.Password, passHash) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Invalid credentials."})
+		return
+	}
+
+	if subStatus != "" && subStatus != "active" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
 		return
 	}
 
@@ -154,6 +168,7 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	perms := ParseCatalogPermissions(permsRaw)
 	profiles, _ := a.fetchUserProfiles(r.Context(), id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "success",
@@ -164,6 +179,7 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 			"email":               email,
 			"subscription_status": subStatus,
 			"is_admin":            isAdmin,
+			"catalog_permissions": perms,
 		},
 		"profiles": profiles,
 	})
@@ -171,25 +187,25 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) Me(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
-	var name, subStatus string
-	var isAdmin bool
-	err := a.db.QueryRow(r.Context(),
-		`SELECT name, subscription_status, is_admin FROM users WHERE id = $1`,
-		claims.UserID,
-	).Scan(&name, &subStatus, &isAdmin)
+	access, err := a.loadUserAccess(r.Context(), claims.UserID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "User not found."})
+		return
+	}
+	if !access.IsActive() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
 		return
 	}
 	profiles, _ := a.fetchUserProfiles(r.Context(), claims.UserID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "success",
 		"user": map[string]any{
-			"id":                  claims.UserID,
-			"name":                name,
-			"email":               claims.Email,
-			"subscription_status": subStatus,
-			"is_admin":            isAdmin,
+			"id":                  access.ID,
+			"name":                access.Name,
+			"email":               access.Email,
+			"subscription_status": access.SubscriptionStatus,
+			"is_admin":            access.IsAdmin,
+			"catalog_permissions": access.Permissions,
 		},
 		"profiles": profiles,
 	})
@@ -401,10 +417,27 @@ func (a *API) resolveProfile(ctx context.Context, userID string, r *http.Request
 
 func (a *API) Home(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	access, err := a.loadUserAccess(r.Context(), claims.UserID)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "User not found."})
+		return
+	}
+	if !access.IsActive() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
+		return
+	}
+
 	profileID, profileName, isKids, err := a.resolveProfile(r.Context(), claims.UserID, r)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "No profile found."})
 		return
+	}
+
+	canViewAdult := access.Permissions.Adult && !isKids
+	effectivePerms := CatalogPermissions{
+		Movies: access.Permissions.Movies,
+		Series: access.Permissions.Series,
+		Adult:  canViewAdult,
 	}
 
 	var (
@@ -419,17 +452,17 @@ func (a *API) Home(w http.ResponseWriter, r *http.Request) {
 
 	g.Go(func() error {
 		var ferr error
-		global, ferr = a.getGlobalCatalog(ctx, isKids)
+		global, ferr = a.getGlobalCatalog(ctx, isKids, effectivePerms)
 		return ferr
 	})
 
 	g.Go(func() error {
-		continueWatching, _ = a.fetchContinueWatching(ctx, profileID, isKids)
+		continueWatching, _ = a.fetchContinueWatching(ctx, profileID, isKids, effectivePerms)
 		return nil
 	})
 
 	g.Go(func() error {
-		myList, myListIDs, _ = a.fetchMyList(ctx, profileID, isKids)
+		myList, myListIDs, _ = a.fetchMyList(ctx, profileID, isKids, effectivePerms)
 		return nil
 	})
 
@@ -439,29 +472,29 @@ func (a *API) Home(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "success",
+		"status":   "success",
+		"is_admin": access.IsAdmin,
 		"profile": map[string]any{
 			"id":      profileID,
 			"name":    profileName,
 			"is_kids": isKids,
 		},
-		"my_list_ids": myListIDs,
+		"catalog_permissions": effectivePerms,
+		"my_list_ids":         myListIDs,
 		"data": map[string]any{
 			"featured":          global.featured,
 			"continue_watching": continueWatching,
 			"my_list":           myList,
 			"movies":            global.movies,
 			"series":            global.series,
+			"adult":             global.adult,
 			"genres":            global.genres,
 		},
 	})
 }
 
-func (a *API) getGlobalCatalog(ctx context.Context, isKids bool) (globalCatalogCache, error) {
-	key := "adult"
-	if isKids {
-		key = "kids"
-	}
+func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPermissions) (globalCatalogCache, error) {
+	key := fmt.Sprintf("k%t_m%t_s%t_a%t", isKids, perms.Movies, perms.Series, perms.Adult)
 
 	a.cacheMu.RLock()
 	cached, ok := a.cache[key]
@@ -470,22 +503,28 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool) (globalCatalogC
 		return cached, nil
 	}
 
-	ratingFilter := ""
-	if isKids {
-		ratingFilter = " WHERE rating = ANY($1)"
+	allowedTypes := []string{}
+	if perms.Movies {
+		allowedTypes = append(allowedTypes, "Movie")
+	}
+	if perms.Series {
+		allowedTypes = append(allowedTypes, "Series")
 	}
 
-	queryList := func(extraWhere, orderBy string, limit int) ([]MediaItem, error) {
-		sql := `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl' FROM media_catalog`
-		var args []any
+	queryStandard := func(extraWhere, orderBy string, limit int) ([]MediaItem, error) {
+		if len(allowedTypes) == 0 {
+			return []MediaItem{}, nil
+		}
+		sql := `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl'
+		        FROM media_catalog
+		        WHERE is_adult = FALSE AND type = ANY($1)`
+		args := []any{allowedTypes}
 		if isKids {
-			sql += ratingFilter
+			sql += " AND rating = ANY($2)"
 			args = append(args, kidsRatings)
-			if extraWhere != "" {
-				sql += " AND " + extraWhere
-			}
-		} else if extraWhere != "" {
-			sql += " WHERE " + extraWhere
+		}
+		if extraWhere != "" {
+			sql += " AND " + extraWhere
 		}
 		sql += " ORDER BY " + orderBy + " LIMIT " + itoa(limit)
 
@@ -498,7 +537,7 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool) (globalCatalogC
 		for rows.Next() {
 			var it MediaItem
 			var gRaw []byte
-			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
 				_ = json.Unmarshal(gRaw, &it.Genres)
 				items = append(items, it)
 			}
@@ -506,17 +545,58 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool) (globalCatalogC
 		return items, nil
 	}
 
-	featured, err := queryList("", "synced_at DESC", 5)
+	queryAdult := func(limit int) ([]MediaItem, error) {
+		if !perms.Adult || isKids {
+			return []MediaItem{}, nil
+		}
+		sql := `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl'
+		        FROM media_catalog
+		        WHERE is_adult = TRUE
+		        ORDER BY synced_at DESC LIMIT ` + itoa(limit)
+		rows, err := a.db.Query(ctx, sql)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		items := []MediaItem{}
+		for rows.Next() {
+			var it MediaItem
+			var gRaw []byte
+			if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+				_ = json.Unmarshal(gRaw, &it.Genres)
+				items = append(items, it)
+			}
+		}
+		return items, nil
+	}
+
+	featured, err := queryStandard("", "synced_at DESC", 5)
 	if err != nil {
 		return globalCatalogCache{}, err
 	}
-	movies, _ := queryList("type = 'Movie'", "year DESC", 20)
-	series, _ := queryList("type = 'Series'", "year DESC", 20)
+
+	adultItems, _ := queryAdult(40)
+	if len(featured) == 0 && len(adultItems) > 0 {
+		limit := len(adultItems)
+		if limit > 5 {
+			limit = 5
+		}
+		featured = append([]MediaItem(nil), adultItems[:limit]...)
+	}
+
+	movies := []MediaItem{}
+	if perms.Movies {
+		movies, _ = queryStandard("type = 'Movie'", "year DESC NULLS LAST, synced_at DESC", 40)
+	}
+	series := []MediaItem{}
+	if perms.Series {
+		series, _ = queryStandard("type = 'Series'", "year DESC NULLS LAST, synced_at DESC", 40)
+	}
 
 	genresList := []string{"Acción", "Animación", "Comedia", "Drama", "Ciencia Ficción"}
 	byGenre := []map[string]any{}
 	for _, gname := range genresList {
-		items, _ := queryList("genres @> '\""+gname+"\"'::jsonb", "year DESC", 12)
+		items, _ := queryStandard("genres @> '\""+gname+"\"'::jsonb", "year DESC NULLS LAST, synced_at DESC", 12)
 		if len(items) > 0 {
 			byGenre = append(byGenre, map[string]any{"genre": gname, "items": items})
 		}
@@ -526,6 +606,7 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool) (globalCatalogC
 		featured: featured,
 		movies:   movies,
 		series:   series,
+		adult:    adultItems,
 		genres:   byGenre,
 		expires:  time.Now().Add(5 * time.Minute),
 	}
@@ -535,18 +616,13 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool) (globalCatalogC
 	return res, nil
 }
 
-func (a *API) fetchContinueWatching(ctx context.Context, profileID string, isKids bool) ([]map[string]any, error) {
-	sql := `SELECT w.id::text, w.position_seconds, w.position_ticks, w.percentage, m.jellyfin_item_id, m.title, m.overview, m.year, m.rating, m.genres, m.type, m.metadata->>'PrimaryImageUrl', m.metadata->>'BackdropImageUrl'
+func (a *API) fetchContinueWatching(ctx context.Context, profileID string, isKids bool, perms CatalogPermissions) ([]map[string]any, error) {
+	sql := `SELECT w.id::text, w.position_seconds, w.position_ticks, w.percentage, m.jellyfin_item_id, m.title, m.overview, m.year, m.rating, m.genres, m.type, m.is_adult, m.metadata->>'PrimaryImageUrl', m.metadata->>'BackdropImageUrl'
 	        FROM watch_history w JOIN media_catalog m ON m.jellyfin_item_id = w.jellyfin_item_id
-	        WHERE w.profile_id = $1 AND w.completed = false AND w.percentage > 0`
-	args := []any{profileID}
-	if isKids {
-		sql += ` AND m.rating = ANY($2)`
-		args = append(args, kidsRatings)
-	}
-	sql += ` ORDER BY w.last_watched_at DESC LIMIT 12`
+	        WHERE w.profile_id = $1 AND w.completed = false AND w.percentage > 0
+	        ORDER BY w.last_watched_at DESC LIMIT 24`
 
-	rows, err := a.db.Query(ctx, sql, args...)
+	rows, err := a.db.Query(ctx, sql, profileID)
 	if err != nil {
 		return nil, err
 	}
@@ -559,7 +635,10 @@ func (a *API) fetchContinueWatching(ctx context.Context, profileID string, isKid
 		var pct float64
 		var it MediaItem
 		var gRaw []byte
-		if err := rows.Scan(&hid, &posSec, &posTicks, &pct, &it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+		if err := rows.Scan(&hid, &posSec, &posTicks, &pct, &it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+			if ok, _ := canProfileAccessMedia(perms, isKids, it.IsAdult, it.Type, it.Rating); !ok {
+				continue
+			}
 			_ = json.Unmarshal(gRaw, &it.Genres)
 			out = append(out, map[string]any{
 				"progress_id":      hid,
@@ -568,23 +647,21 @@ func (a *API) fetchContinueWatching(ctx context.Context, profileID string, isKid
 				"percentage":       pct,
 				"item":             it,
 			})
+			if len(out) >= 12 {
+				break
+			}
 		}
 	}
 	return out, nil
 }
 
-func (a *API) fetchMyList(ctx context.Context, profileID string, isKids bool) ([]MediaItem, []string, error) {
-	sql := `SELECT m.jellyfin_item_id, m.title, m.overview, m.year, m.rating, m.genres, m.type, m.metadata->>'PrimaryImageUrl', m.metadata->>'BackdropImageUrl'
+func (a *API) fetchMyList(ctx context.Context, profileID string, isKids bool, perms CatalogPermissions) ([]MediaItem, []string, error) {
+	sql := `SELECT m.jellyfin_item_id, m.title, m.overview, m.year, m.rating, m.genres, m.type, m.is_adult, m.metadata->>'PrimaryImageUrl', m.metadata->>'BackdropImageUrl'
 	        FROM my_list l JOIN media_catalog m ON m.jellyfin_item_id = l.jellyfin_item_id
-	        WHERE l.profile_id = $1`
-	args := []any{profileID}
-	if isKids {
-		sql += ` AND m.rating = ANY($2)`
-		args = append(args, kidsRatings)
-	}
-	sql += ` ORDER BY l.added_at DESC LIMIT 20`
+	        WHERE l.profile_id = $1
+	        ORDER BY l.added_at DESC LIMIT 40`
 
-	rows, err := a.db.Query(ctx, sql, args...)
+	rows, err := a.db.Query(ctx, sql, profileID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -594,10 +671,16 @@ func (a *API) fetchMyList(ctx context.Context, profileID string, isKids bool) ([
 	for rows.Next() {
 		var it MediaItem
 		var gRaw []byte
-		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
+			if ok, _ := canProfileAccessMedia(perms, isKids, it.IsAdult, it.Type, it.Rating); !ok {
+				continue
+			}
 			_ = json.Unmarshal(gRaw, &it.Genres)
 			items = append(items, it)
 			ids = append(ids, it.JellyfinItemID)
+			if len(items) >= 20 {
+				break
+			}
 		}
 	}
 	return items, ids, nil
@@ -611,14 +694,24 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	access, err := a.loadUserAccess(r.Context(), claims.UserID)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "User not found."})
+		return
+	}
+	if !access.IsActive() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
+		return
+	}
+
 	profileID, _, isKids, _ := a.resolveProfile(r.Context(), claims.UserID, r)
 
 	var it MediaItem
 	var gRaw, mRaw []byte
-	err := a.db.QueryRow(r.Context(),
-		`SELECT jellyfin_item_id, title, overview, year, rating, genres, type, metadata FROM media_catalog WHERE jellyfin_item_id = $1`,
+	err = a.db.QueryRow(r.Context(),
+		`SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata FROM media_catalog WHERE jellyfin_item_id = $1`,
 		itemID,
-	).Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &mRaw)
+	).Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &mRaw)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Media not found."})
@@ -630,9 +723,8 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(gRaw, &it.Genres)
 	_ = json.Unmarshal(mRaw, &it.Metadata)
 
-	// Strict Kids check (blocks NULL ratings too)
-	if isKids && (it.Rating == nil || !contains(kidsRatings, *it.Rating)) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Blocked by Kids parental filter."})
+	if allowed, denyMsg := canProfileAccessMedia(access.Permissions, isKids, it.IsAdult, it.Type, it.Rating); !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": denyMsg})
 		return
 	}
 
@@ -753,6 +845,11 @@ func (a *API) UpdateProgress(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) ToggleMyList(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	access, err := a.loadUserAccess(r.Context(), claims.UserID)
+	if err != nil || !access.IsActive() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta no está activa."})
+		return
+	}
 	var body struct {
 		ProfileID      string `json:"profile_id"`
 		JellyfinItemID string `json:"jellyfin_item_id"`
@@ -762,10 +859,23 @@ func (a *API) ToggleMyList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var owned bool
-	_ = a.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM profiles WHERE id = $1 AND user_id = $2)`, body.ProfileID, claims.UserID).Scan(&owned)
-	if !owned {
+	var isKids bool
+	err = a.db.QueryRow(r.Context(), `SELECT is_kids FROM profiles WHERE id = $1 AND user_id = $2`, body.ProfileID, claims.UserID).Scan(&isKids)
+	if err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden profile."})
+		return
+	}
+
+	var mediaType string
+	var isAdult bool
+	var rating *string
+	err = a.db.QueryRow(r.Context(), `SELECT type, is_adult, rating FROM media_catalog WHERE jellyfin_item_id = $1`, body.JellyfinItemID).Scan(&mediaType, &isAdult, &rating)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Media not found."})
+		return
+	}
+	if allowed, denyMsg := canProfileAccessMedia(access.Permissions, isKids, isAdult, mediaType, rating); !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": denyMsg})
 		return
 	}
 
@@ -775,7 +885,7 @@ func (a *API) ToggleMyList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err := a.db.Exec(r.Context(),
+	_, err = a.db.Exec(r.Context(),
 		`INSERT INTO my_list (id, profile_id, jellyfin_item_id, added_at, created_at, updated_at)
 		 VALUES (gen_random_uuid(), $1, $2, NOW(), NOW(), NOW())`,
 		body.ProfileID, body.JellyfinItemID,
@@ -829,7 +939,7 @@ func (a *API) PresignedUploadURL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(r.Context(), `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, metadata->>'PrimaryImageUrl' FROM media_catalog ORDER BY synced_at DESC LIMIT 100`)
+	rows, err := a.db.Query(r.Context(), `SELECT jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata->>'PrimaryImageUrl', metadata->>'BackdropImageUrl' FROM media_catalog ORDER BY synced_at DESC LIMIT 500`)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "DB error."})
 		return
@@ -837,15 +947,64 @@ func (a *API) AdminCatalog(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	items := []MediaItem{}
+	var moviesCount, seriesCount, adultCount int
 	for rows.Next() {
 		var it MediaItem
 		var gRaw []byte
-		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.PrimaryImageURL); err == nil {
+		if err := rows.Scan(&it.JellyfinItemID, &it.Title, &it.Overview, &it.Year, &it.Rating, &gRaw, &it.Type, &it.IsAdult, &it.PrimaryImageURL, &it.BackdropImageURL); err == nil {
 			_ = json.Unmarshal(gRaw, &it.Genres)
 			items = append(items, it)
+			if it.IsAdult {
+				adultCount++
+			} else if it.Type == "Series" {
+				seriesCount++
+			} else {
+				moviesCount++
+			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "success", "data": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "success",
+		"counts": map[string]int{
+			"movies": moviesCount,
+			"series": seriesCount,
+			"adult":  adultCount,
+			"total":  len(items),
+		},
+		"data": items,
+	})
+}
+
+func (a *API) UpdateCatalogItem(w http.ResponseWriter, r *http.Request) {
+	itemID := chi.URLParam(r, "itemId")
+	var body struct {
+		IsAdult *bool `json:"is_adult"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.IsAdult == nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El campo is_adult es requerido."})
+		return
+	}
+
+	var title string
+	err := a.db.QueryRow(r.Context(),
+		`UPDATE media_catalog SET is_adult = $1, updated_at = NOW() WHERE jellyfin_item_id = $2 RETURNING title`,
+		*body.IsAdult, itemID,
+	).Scan(&title)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Ítem no encontrado."})
+		return
+	}
+
+	a.invalidateCatalogCache()
+	msg := "\"" + title + "\" movido al catálogo estándar."
+	if *body.IsAdult {
+		msg = "\"" + title + "\" movido al catálogo Adultos (+18)."
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "success",
+		"message":  msg,
+		"is_adult": *body.IsAdult,
+	})
 }
 
 func (a *API) DeleteCatalogItem(w http.ResponseWriter, r *http.Request) {
@@ -896,6 +1055,7 @@ func (a *API) IndexMediaItem(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Key          string   `json:"key"`
 		Type         string   `json:"type"`
+		IsAdult      *bool    `json:"is_adult"`
 		Title        string   `json:"title"`
 		Year         int      `json:"year"`
 		Overview     string   `json:"overview"`
@@ -911,6 +1071,7 @@ func (a *API) IndexMediaItem(w http.ResponseWriter, r *http.Request) {
 
 	res, err := a.scanner.IndexKey(r.Context(), body.Key, &scanner.IndexHints{
 		Type:         body.Type,
+		IsAdult:      body.IsAdult,
 		Title:        body.Title,
 		Year:         body.Year,
 		Overview:     body.Overview,

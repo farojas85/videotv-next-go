@@ -61,10 +61,10 @@ export function MediaCarouselRow({
                   <img src={imgSrc} alt={media.title} loading="lazy" />
 
                   <span
-                    className={`badge ${media.type === 'Series' ? 'badge-blue' : 'badge-red'}`}
+                    className={`badge ${media.is_adult ? 'badge-red' : media.type === 'Series' ? 'badge-blue' : 'badge-red'}`}
                     style={{ position: 'absolute', top: 8, left: 8, fontSize: '0.65rem' }}
                   >
-                    {media.type === 'Series' ? 'SERIE' : 'PELÍCULA'}
+                    {media.is_adult ? 'ADULTOS +18' : media.type === 'Series' ? 'SERIE' : 'PELÍCULA'}
                   </span>
 
                   {media.rating && (

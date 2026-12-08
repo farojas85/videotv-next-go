@@ -41,6 +41,7 @@ type CatalogRecord struct {
 	Rating   string
 	Genres   []string
 	Type     string
+	IsAdult  bool
 	Metadata map[string]any
 }
 
@@ -96,8 +97,8 @@ func (s *PGCatalogStore) UpsertMedia(ctx context.Context, item CatalogRecord) er
 	}
 
 	_, err = s.pool.Exec(ctx,
-		`INSERT INTO media_catalog (jellyfin_item_id, title, overview, year, rating, genres, type, metadata, synced_at, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, NOW(), NOW(), NOW())
+		`INSERT INTO media_catalog (jellyfin_item_id, title, overview, year, rating, genres, type, is_adult, metadata, synced_at, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::jsonb, NOW(), NOW(), NOW())
 		 ON CONFLICT (jellyfin_item_id) DO UPDATE SET
 		   title = EXCLUDED.title,
 		   overview = COALESCE(EXCLUDED.overview, media_catalog.overview),
@@ -105,16 +106,18 @@ func (s *PGCatalogStore) UpsertMedia(ctx context.Context, item CatalogRecord) er
 		   rating = COALESCE(EXCLUDED.rating, media_catalog.rating),
 		   genres = CASE WHEN jsonb_array_length(EXCLUDED.genres) > 0 THEN EXCLUDED.genres ELSE media_catalog.genres END,
 		   type = EXCLUDED.type,
+		   is_adult = EXCLUDED.is_adult,
 		   metadata = COALESCE(media_catalog.metadata, '{}'::jsonb) || EXCLUDED.metadata,
 		   synced_at = NOW(),
 		   updated_at = NOW()`,
-		item.ItemID, item.Title, overview, year, rating, string(genresJSON), item.Type, string(metaJSON),
+		item.ItemID, item.Title, overview, year, rating, string(genresJSON), item.Type, item.IsAdult, string(metaJSON),
 	)
 	return err
 }
 
 type IndexHints struct {
 	Type         string   `json:"type,omitempty"`
+	IsAdult      *bool    `json:"is_adult,omitempty"`
 	Title        string   `json:"title,omitempty"`
 	Year         int      `json:"year,omitempty"`
 	Overview     string   `json:"overview,omitempty"`
@@ -131,6 +134,7 @@ type ScanItemResult struct {
 	Key              string   `json:"key"`
 	Title            string   `json:"title"`
 	Type             string   `json:"type"`
+	IsAdult          bool     `json:"is_adult"`
 	Year             int      `json:"year,omitempty"`
 	TMDBMatched      bool     `json:"tmdb_matched"`
 	ProbeOK          bool     `json:"probe_ok"`
@@ -177,6 +181,7 @@ func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (
 
 	parsed := ParseKey(cleanedKey)
 	mediaType := parsed.MediaType
+	isAdult := parsed.IsAdult
 	title := parsed.Title
 	year := parsed.Year
 	season := parsed.Season
@@ -186,8 +191,14 @@ func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (
 	var fileSize int64
 
 	if hints != nil {
-		if norm := normalizeMediaType(hints.Type); norm != "" {
+		if strings.EqualFold(strings.TrimSpace(hints.Type), "adult") {
+			isAdult = true
+			mediaType = "Movie"
+		} else if norm := normalizeMediaType(hints.Type); norm != "" {
 			mediaType = norm
+		}
+		if hints.IsAdult != nil {
+			isAdult = *hints.IsAdult
 		}
 		if strings.TrimSpace(hints.Title) != "" {
 			title = strings.TrimSpace(hints.Title)
@@ -217,11 +228,12 @@ func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (
 	}
 
 	res := &ScanItemResult{
-		ItemID: parsed.ItemID,
-		Key:    cleanedKey,
-		Title:  title,
-		Type:   mediaType,
-		Year:   year,
+		ItemID:  parsed.ItemID,
+		Key:     cleanedKey,
+		Title:   title,
+		Type:    mediaType,
+		IsAdult: isAdult,
+		Year:    year,
 	}
 
 	// 1. External metadata cascade enrichment (TMDB -> OMDb, non-fatal)
@@ -445,6 +457,7 @@ func (s *Service) IndexKey(ctx context.Context, key string, hints *IndexHints) (
 		Rating:   rating,
 		Genres:   genres,
 		Type:     mediaType,
+		IsAdult:  isAdult,
 		Metadata: metadata,
 	}
 

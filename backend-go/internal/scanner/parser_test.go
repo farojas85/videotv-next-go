@@ -28,6 +28,7 @@ func TestParseKey(t *testing.T) {
 		name             string
 		key              string
 		wantType         string
+		wantAdult        bool
 		wantTitle        string
 		wantYear         int
 		wantSeason       int
@@ -112,6 +113,16 @@ func TestParseKey(t *testing.T) {
 			wantSubLang:  "en",
 		},
 		{
+			name:      "structured adult folder",
+			key:       "adult/Midnight Show (2025)/Midnight Show (2025).mp4",
+			wantType:  "Movie",
+			wantAdult: true,
+			wantTitle: "Midnight Show",
+			wantYear:  2025,
+			wantExt:   "mp4",
+			wantVideo: true,
+		},
+		{
 			name:      "hls manifest treated as video",
 			key:       "movies/Dune (2021)/master.m3u8",
 			wantType:  "Movie",
@@ -130,6 +141,9 @@ func TestParseKey(t *testing.T) {
 			}
 			if got.MediaType != tt.wantType {
 				t.Errorf("MediaType = %q, want %q", got.MediaType, tt.wantType)
+			}
+			if got.IsAdult != tt.wantAdult {
+				t.Errorf("IsAdult = %v, want %v", got.IsAdult, tt.wantAdult)
 			}
 			if got.Title != tt.wantTitle {
 				t.Errorf("Title = %q, want %q", got.Title, tt.wantTitle)

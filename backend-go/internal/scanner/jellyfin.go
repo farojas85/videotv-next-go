@@ -142,6 +142,9 @@ func (s *JellyfinSyncer) Sync(ctx context.Context) (*JellyfinSyncSummary, error)
 			metadata["ImdbId"] = imdbID
 		}
 
+		lowerPath := strings.ToLower(strings.TrimSpace(item.Path))
+		isAdult := strings.HasPrefix(lowerPath, "adult/") || strings.Contains(lowerPath, "/adult/")
+
 		record := CatalogRecord{
 			ItemID:   itemID,
 			Title:    strings.TrimSpace(item.Name),
@@ -150,6 +153,7 @@ func (s *JellyfinSyncer) Sync(ctx context.Context) (*JellyfinSyncSummary, error)
 			Rating:   strings.TrimSpace(item.OfficialRating),
 			Genres:   item.Genres,
 			Type:     mediaType,
+			IsAdult:  isAdult,
 			Metadata: metadata,
 		}
 

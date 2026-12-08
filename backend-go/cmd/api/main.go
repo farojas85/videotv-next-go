@@ -31,6 +31,10 @@ func main() {
 	}
 	defer pool.Close()
 
+	if err := handlers.EnsureSchema(ctx, pool); err != nil {
+		log.Printf("warning: schema auto-migration failed: %v", err)
+	}
+
 	telemetryAPIKey := ""
 	if cfg.JellyfinActive {
 		telemetryAPIKey = cfg.JellyfinAPIKey
@@ -85,11 +89,20 @@ func main() {
 				r.Use(api.RequireAdmin)
 				r.Get("/status", api.AdminMediaStatus)
 				r.Get("/catalog", api.AdminCatalog)
+				r.Patch("/catalog/{itemId}", api.UpdateCatalogItem)
 				r.Delete("/catalog/{itemId}", api.DeleteCatalogItem)
 				r.Post("/presigned-upload-url", api.PresignedUploadURL)
 				r.Post("/scan", api.ScanCatalog)
 				r.Post("/index", api.IndexMediaItem)
 				r.Post("/sync-jellyfin", api.SyncJellyfin)
+			})
+
+			r.Route("/admin/users", func(r chi.Router) {
+				r.Use(api.RequireAdmin)
+				r.Get("/", api.AdminListUsers)
+				r.Post("/", api.AdminCreateUser)
+				r.Put("/{id}", api.AdminUpdateUser)
+				r.Delete("/{id}", api.AdminDeleteUser)
 			})
 		})
 	})
@@ -120,7 +133,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Profile-Id")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

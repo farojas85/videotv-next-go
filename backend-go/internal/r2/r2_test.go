@@ -21,6 +21,17 @@ func TestBuildMediaKey_SanitizationAndAllowlist(t *testing.T) {
 	if _, _, err := BuildMediaKey("movie", "Test", 2025, 0, 0, "", "payload.html", ""); err == nil {
 		t.Fatal("expected unsupported extension error for .html")
 	}
+
+	adultKey, adultMime, err := BuildMediaKey("adult", "Midnight Club", 2025, 0, 0, "", "video.mp4", "")
+	if err != nil {
+		t.Fatalf("unexpected adult error: %v", err)
+	}
+	if adultMime != "video/mp4" {
+		t.Fatalf("expected video/mp4, got %s", adultMime)
+	}
+	if adultKey != "adult/Midnight Club (2025)/Midnight Club (2025).mp4" {
+		t.Fatalf("unexpected adult key: %s", adultKey)
+	}
 }
 
 func TestKeyFromMediaPath(t *testing.T) {

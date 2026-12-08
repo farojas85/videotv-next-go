@@ -1,0 +1,536 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"videotv-backend/internal/auth"
+)
+
+// CatalogPermissions controls which catalogs a user account may access.
+// Adult (+18) is disabled by default for ALL accounts (including admins) until explicitly enabled.
+type CatalogPermissions struct {
+	Movies bool `json:"movies"`
+	Series bool `json:"series"`
+	Adult  bool `json:"adult"`
+}
+
+type CatalogPermissionsInput struct {
+	Movies *bool `json:"movies"`
+	Series *bool `json:"series"`
+	Adult  *bool `json:"adult"`
+}
+
+func DefaultCatalogPermissions() CatalogPermissions {
+	return CatalogPermissions{
+		Movies: true,
+		Series: true,
+		Adult:  false,
+	}
+}
+
+// ParseCatalogPermissions decodes the users.catalog_permissions JSONB column,
+// always defaulting Adult to false when absent or NULL.
+func ParseCatalogPermissions(raw []byte) CatalogPermissions {
+	perms := DefaultCatalogPermissions()
+	if len(raw) == 0 {
+		return perms
+	}
+	var in CatalogPermissionsInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return perms
+	}
+	return NormalizeCatalogPermissions(&in, perms)
+}
+
+func NormalizeCatalogPermissions(in *CatalogPermissionsInput, base CatalogPermissions) CatalogPermissions {
+	out := base
+	if in == nil {
+		return out
+	}
+	if in.Movies != nil {
+		out.Movies = *in.Movies
+	}
+	if in.Series != nil {
+		out.Series = *in.Series
+	}
+	if in.Adult != nil {
+		out.Adult = *in.Adult
+	}
+	return out
+}
+
+// EnsureSchema idempotently adds columns/indexes needed for adult catalog and user permissions
+// so existing production databases upgrade cleanly on startup.
+func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return nil
+	}
+	stmts := []string{
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS catalog_permissions JSONB NULL`,
+		`ALTER TABLE media_catalog ADD COLUMN IF NOT EXISTS is_adult BOOLEAN NOT NULL DEFAULT FALSE`,
+		`CREATE INDEX IF NOT EXISTS idx_media_catalog_is_adult ON media_catalog (is_adult)`,
+		`UPDATE media_catalog
+		 SET is_adult = TRUE
+		 WHERE is_adult = FALSE
+		   AND (
+		     COALESCE(metadata->>'Path', '') ILIKE 'adult/%'
+		     OR COALESCE(metadata->>'Path', '') ILIKE '/adult/%'
+		     OR COALESCE(metadata->>'Path', '') ILIKE '/media/adult/%'
+		   )`,
+	}
+	for _, stmt := range stmts {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type userAccess struct {
+	ID                 string
+	Name               string
+	Email              string
+	IsAdmin            bool
+	SubscriptionStatus string
+	Permissions        CatalogPermissions
+}
+
+func (u userAccess) IsActive() bool {
+	return u.SubscriptionStatus == "" || u.SubscriptionStatus == "active"
+}
+
+func (a *API) loadUserAccess(ctx context.Context, userID string) (userAccess, error) {
+	var u userAccess
+	var permsRaw []byte
+	err := a.db.QueryRow(ctx,
+		`SELECT id::text, name, email, is_admin, subscription_status, catalog_permissions
+		 FROM users WHERE id = $1`,
+		userID,
+	).Scan(&u.ID, &u.Name, &u.Email, &u.IsAdmin, &u.SubscriptionStatus, &permsRaw)
+	if err != nil {
+		return userAccess{}, err
+	}
+	u.Permissions = ParseCatalogPermissions(permsRaw)
+	return u, nil
+}
+
+func canProfileAccessMedia(perms CatalogPermissions, isKids bool, isAdult bool, mediaType string, rating *string) (bool, string) {
+	if isAdult {
+		if isKids {
+			return false, "El contenido para adultos (+18) está bloqueado en perfiles infantiles."
+		}
+		if !perms.Adult {
+			return false, "Tu cuenta no cuenta con privilegios para acceder al catálogo de adultos (+18)."
+		}
+		return true, ""
+	}
+
+	if mediaType == "Movie" && !perms.Movies {
+		return false, "Tu cuenta no tiene privilegios para acceder al catálogo de películas."
+	}
+	if mediaType == "Series" && !perms.Series {
+		return false, "Tu cuenta no tiene privilegios para acceder al catálogo de series."
+	}
+	if isKids && (rating == nil || !contains(kidsRatings, *rating)) {
+		return false, "Contenido bloqueado por el filtro de control parental infantil."
+	}
+	return true, ""
+}
+
+type adminUserDTO struct {
+	ID                 string             `json:"id"`
+	Name               string             `json:"name"`
+	Email              string             `json:"email"`
+	IsAdmin            bool               `json:"is_admin"`
+	SubscriptionStatus string             `json:"subscription_status"`
+	CatalogPermissions CatalogPermissions `json:"catalog_permissions"`
+	ProfilesCount      int                `json:"profiles_count"`
+	CreatedAt          *string            `json:"created_at,omitempty"`
+}
+
+func (a *API) fetchAdminUserByID(ctx context.Context, id string) (*adminUserDTO, error) {
+	var dto adminUserDTO
+	var permsRaw []byte
+	var createdAt *time.Time
+	err := a.db.QueryRow(ctx,
+		`SELECT u.id::text, u.name, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
+		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id) AS profiles_count,
+		        u.created_at
+		 FROM users u
+		 WHERE u.id = $1`,
+		id,
+	).Scan(&dto.ID, &dto.Name, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw, &dto.ProfilesCount, &createdAt)
+	if err != nil {
+		return nil, err
+	}
+	dto.CatalogPermissions = ParseCatalogPermissions(permsRaw)
+	if createdAt != nil {
+		s := createdAt.UTC().Format(time.RFC3339)
+		dto.CreatedAt = &s
+	}
+	return &dto, nil
+}
+
+// AdminListUsers handles GET /api/admin/users
+func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+
+	rows, err := a.db.Query(r.Context(),
+		`SELECT u.id::text, u.name, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
+		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id) AS profiles_count,
+		        u.created_at
+		 FROM users u
+		 ORDER BY u.is_admin DESC, u.name ASC`,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudieron cargar los usuarios."})
+		return
+	}
+	defer rows.Close()
+
+	allUsers := []adminUserDTO{}
+	filtered := []adminUserDTO{}
+	searchLower := strings.ToLower(search)
+
+	var activeCount, suspendedCount, adminCount, adultEnabledCount int
+
+	for rows.Next() {
+		var dto adminUserDTO
+		var permsRaw []byte
+		var createdAt *time.Time
+		if err := rows.Scan(&dto.ID, &dto.Name, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw, &dto.ProfilesCount, &createdAt); err != nil {
+			continue
+		}
+		dto.CatalogPermissions = ParseCatalogPermissions(permsRaw)
+		if createdAt != nil {
+			s := createdAt.UTC().Format(time.RFC3339)
+			dto.CreatedAt = &s
+		}
+
+		allUsers = append(allUsers, dto)
+		if dto.SubscriptionStatus == "active" {
+			activeCount++
+		} else {
+			suspendedCount++
+		}
+		if dto.IsAdmin {
+			adminCount++
+		}
+		if dto.CatalogPermissions.Adult {
+			adultEnabledCount++
+		}
+
+		if searchLower == "" ||
+			strings.Contains(strings.ToLower(dto.Name), searchLower) ||
+			strings.Contains(strings.ToLower(dto.Email), searchLower) {
+			filtered = append(filtered, dto)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "success",
+		"summary": map[string]int{
+			"total":         len(allUsers),
+			"active":        activeCount,
+			"suspended":     suspendedCount,
+			"admins":        adminCount,
+			"adult_enabled": adultEnabledCount,
+		},
+		"data": filtered,
+	})
+}
+
+// AdminCreateUser handles POST /api/admin/users
+func (a *API) AdminCreateUser(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name               string                   `json:"name"`
+		Email              string                   `json:"email"`
+		Password           string                   `json:"password"`
+		IsAdmin            bool                     `json:"is_admin"`
+		SubscriptionStatus string                   `json:"subscription_status"`
+		CatalogPermissions *CatalogPermissionsInput `json:"catalog_permissions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "JSON inválido."})
+		return
+	}
+
+	name := strings.TrimSpace(body.Name)
+	email := strings.ToLower(strings.TrimSpace(body.Email))
+	if name == "" || len(name) > 120 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El nombre es obligatorio (máx. 120 caracteres)."})
+		return
+	}
+	if email == "" || !strings.Contains(email, "@") || len(email) > 255 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ingresa un correo electrónico válido."})
+		return
+	}
+	if len(body.Password) < 8 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "La contraseña debe tener al menos 8 caracteres."})
+		return
+	}
+
+	subStatus := strings.TrimSpace(body.SubscriptionStatus)
+	if subStatus == "" {
+		subStatus = "active"
+	}
+	if subStatus != "active" && subStatus != "suspended" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Estado de suscripción inválido (active o suspended)."})
+		return
+	}
+
+	perms := NormalizeCatalogPermissions(body.CatalogPermissions, DefaultCatalogPermissions())
+	permsJSON, _ := json.Marshal(perms)
+
+	passHash, err := auth.HashBcrypt(body.Password)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo cifrar la contraseña."})
+		return
+	}
+
+	tx, err := a.db.Begin(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Error de base de datos."})
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var newID string
+	err = tx.QueryRow(r.Context(),
+		`INSERT INTO users (id, name, email, password, subscription_status, is_admin, catalog_permissions, settings, created_at, updated_at)
+		 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6::jsonb, '{"theme":"dark","max_concurrent_streams":4}'::jsonb, NOW(), NOW())
+		 RETURNING id::text`,
+		name, email, passHash, subStatus, body.IsAdmin, string(permsJSON),
+	).Scan(&newID)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ya existe un usuario registrado con ese correo electrónico."})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo crear el usuario."})
+		return
+	}
+
+	avatar := "https://api.dicebear.com/7.x/bottts/svg?seed=" + url.QueryEscape(name) + "&backgroundColor=e50914"
+	_, err = tx.Exec(r.Context(),
+		`INSERT INTO profiles (id, user_id, name, avatar_url, is_kids, pin, preferences, created_at, updated_at)
+		 VALUES (gen_random_uuid(), $1, 'Principal', $2, FALSE, NULL, '{"audio_language":"es","subtitle_language":"es","autoplay_next_episode":true}'::jsonb, NOW(), NOW())`,
+		newID, avatar,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo crear el perfil inicial del usuario."})
+		return
+	}
+
+	if err := tx.Commit(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Error al confirmar creación de usuario."})
+		return
+	}
+
+	dto, err := a.fetchAdminUserByID(r.Context(), newID)
+	if err != nil {
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"status":  "success",
+			"message": "Usuario creado correctamente.",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"status":  "success",
+		"message": "Usuario creado correctamente.",
+		"data":    dto,
+	})
+}
+
+// AdminUpdateUser handles PUT /api/admin/users/{id}
+func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	targetID := chi.URLParam(r, "id")
+
+	existing, err := a.loadUserAccess(r.Context(), targetID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "ID de usuario inválido."})
+		return
+	}
+
+	var body struct {
+		Name               *string                  `json:"name"`
+		Email              *string                  `json:"email"`
+		Password           *string                  `json:"password"`
+		IsAdmin            *bool                    `json:"is_admin"`
+		SubscriptionStatus *string                  `json:"subscription_status"`
+		CatalogPermissions *CatalogPermissionsInput `json:"catalog_permissions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "JSON inválido."})
+		return
+	}
+
+	name := existing.Name
+	if body.Name != nil {
+		name = strings.TrimSpace(*body.Name)
+	}
+	email := existing.Email
+	if body.Email != nil {
+		email = strings.ToLower(strings.TrimSpace(*body.Email))
+	}
+	if name == "" || len(name) > 120 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El nombre es obligatorio (máx. 120 caracteres)."})
+		return
+	}
+	if email == "" || !strings.Contains(email, "@") || len(email) > 255 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ingresa un correo electrónico válido."})
+		return
+	}
+
+	targetIsAdmin := existing.IsAdmin
+	if body.IsAdmin != nil {
+		targetIsAdmin = *body.IsAdmin
+	}
+
+	targetStatus := existing.SubscriptionStatus
+	if body.SubscriptionStatus != nil && strings.TrimSpace(*body.SubscriptionStatus) != "" {
+		targetStatus = strings.TrimSpace(*body.SubscriptionStatus)
+	}
+	if targetStatus != "active" && targetStatus != "suspended" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Estado de suscripción inválido."})
+		return
+	}
+
+	if claims.UserID == existing.ID {
+		if !targetIsAdmin {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "No puedes quitarte el rol de administrador a tu propia cuenta."})
+			return
+		}
+		if targetStatus != "active" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "No puedes suspender tu propia cuenta de administrador."})
+			return
+		}
+	}
+
+	if existing.IsAdmin && !targetIsAdmin {
+		var adminCount int
+		_ = a.db.QueryRow(r.Context(), `SELECT COUNT(*) FROM users WHERE is_admin = TRUE`).Scan(&adminCount)
+		if adminCount <= 1 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Debe existir al menos un usuario administrador en el sistema."})
+			return
+		}
+	}
+
+	perms := NormalizeCatalogPermissions(body.CatalogPermissions, existing.Permissions)
+	permsJSON, _ := json.Marshal(perms)
+
+	if body.Password != nil && strings.TrimSpace(*body.Password) != "" {
+		if len(*body.Password) < 8 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "La nueva contraseña debe tener al menos 8 caracteres."})
+			return
+		}
+		passHash, err := auth.HashBcrypt(*body.Password)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo cifrar la contraseña."})
+			return
+		}
+		_, err = a.db.Exec(r.Context(),
+			`UPDATE users
+			 SET name = $1, email = $2, password = $3, is_admin = $4, subscription_status = $5,
+			     catalog_permissions = $6::jsonb, updated_at = NOW()
+			 WHERE id = $7`,
+			name, email, passHash, targetIsAdmin, targetStatus, string(permsJSON), targetID,
+		)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ese correo ya está en uso por otro usuario."})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo actualizar el usuario."})
+			return
+		}
+	} else {
+		_, err = a.db.Exec(r.Context(),
+			`UPDATE users
+			 SET name = $1, email = $2, is_admin = $3, subscription_status = $4,
+			     catalog_permissions = $5::jsonb, updated_at = NOW()
+			 WHERE id = $6`,
+			name, email, targetIsAdmin, targetStatus, string(permsJSON), targetID,
+		)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Ese correo ya está en uso por otro usuario."})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo actualizar el usuario."})
+			return
+		}
+	}
+
+	dto, err := a.fetchAdminUserByID(r.Context(), targetID)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "Usuario actualizado correctamente."})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"message": "Usuario actualizado correctamente.",
+		"data":    dto,
+	})
+}
+
+// AdminDeleteUser handles DELETE /api/admin/users/{id}
+func (a *API) AdminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	targetID := chi.URLParam(r, "id")
+
+	existing, err := a.loadUserAccess(r.Context(), targetID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "ID de usuario inválido."})
+		return
+	}
+
+	if claims.UserID == existing.ID {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "No puedes eliminar tu propia cuenta mientras estás conectado."})
+		return
+	}
+
+	if existing.IsAdmin {
+		var adminCount int
+		_ = a.db.QueryRow(r.Context(), `SELECT COUNT(*) FROM users WHERE is_admin = TRUE`).Scan(&adminCount)
+		if adminCount <= 1 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "No puedes eliminar al único administrador del sistema."})
+			return
+		}
+	}
+
+	if _, err := a.db.Exec(r.Context(), `DELETE FROM users WHERE id = $1`, targetID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo eliminar el usuario."})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "success",
+		"message": "Usuario " + existing.Email + " eliminado correctamente.",
+	})
+}

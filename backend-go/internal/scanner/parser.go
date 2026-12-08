@@ -36,6 +36,7 @@ type ParsedMedia struct {
 	ItemID       string
 	Key          string
 	MediaType    string
+	IsAdult      bool
 	Title        string
 	Year         int
 	Season       int
@@ -84,6 +85,20 @@ func ParseKey(key string) ParsedMedia {
 	parts := strings.Split(trimmed, "/")
 
 	// Check structured folder conventions first.
+	if len(parts) >= 2 && (strings.EqualFold(parts[0], "adult") || strings.EqualFold(parts[0], "adulto") || strings.EqualFold(parts[0], "adultos") || strings.EqualFold(parts[0], "xxx")) {
+		pm.MediaType = "Movie"
+		pm.IsAdult = true
+		source := stem
+		if len(parts) >= 3 {
+			source = parts[1]
+		}
+		pm.Title, pm.Year = parseTitleAndYear(source)
+		if pm.Year == 0 {
+			_, pm.Year = parseTitleAndYear(stem)
+		}
+		return pm
+	}
+
 	if len(parts) >= 2 && strings.EqualFold(parts[0], "movies") {
 		pm.MediaType = "Movie"
 		source := stem

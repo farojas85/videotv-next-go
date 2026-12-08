@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS users (
     password VARCHAR(255) NOT NULL,
     subscription_status VARCHAR(50) NOT NULL DEFAULT 'active',
     is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+    catalog_permissions JSONB NULL,
     settings JSONB NULL,
     remember_token VARCHAR(100) NULL,
     created_at TIMESTAMP NULL DEFAULT NOW(),
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS media_catalog (
     rating VARCHAR(50) NULL,
     genres JSONB NULL,
     type VARCHAR(50) NOT NULL,
+    is_adult BOOLEAN NOT NULL DEFAULT FALSE,
     metadata JSONB NULL,
     synced_at TIMESTAMP NOT NULL DEFAULT NOW(),
     created_at TIMESTAMP NULL DEFAULT NOW(),
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS media_catalog (
 );
 
 CREATE INDEX IF NOT EXISTS idx_media_catalog_type_year ON media_catalog (type, year);
+CREATE INDEX IF NOT EXISTS idx_media_catalog_is_adult ON media_catalog (is_adult);
 CREATE INDEX IF NOT EXISTS idx_media_catalog_genres_gin ON media_catalog USING GIN (genres);
 
 CREATE TABLE IF NOT EXISTS watch_history (
