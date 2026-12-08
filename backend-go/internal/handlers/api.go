@@ -23,6 +23,7 @@ import (
 	"videotv-backend/internal/r2"
 	"videotv-backend/internal/scanner"
 	"videotv-backend/internal/telemetry"
+	"videotv-backend/internal/transcode"
 )
 
 type ctxKey string
@@ -71,6 +72,7 @@ type API struct {
 	telemetry    *telemetry.WorkerPool
 	scanner      *scanner.Service
 	jellyfinSync *scanner.JellyfinSyncer
+	streamer     *transcode.Streamer
 	loginLimiter *auth.KeyLimiter
 	pinLimiter   *auth.KeyLimiter
 
@@ -86,6 +88,7 @@ func NewAPI(db *pgxpool.Pool, cfg config.Config, r2Client *r2.Client, tp *teleme
 		telemetry:    tp,
 		scanner:      sc,
 		jellyfinSync: jfSync,
+		streamer:     transcode.NewStreamer(cfg.FFmpegPath, 2, 2),
 		loginLimiter: auth.NewKeyLimiter(rate.Every(6*time.Second), 10),
 		pinLimiter:   auth.NewKeyLimiter(rate.Every(12*time.Second), 5),
 		cache:        make(map[string]globalCatalogCache),
@@ -844,10 +847,36 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		fallbackHLSVal = fallbackHLS
 	}
 
+	// Evaluate codec & container compatibility for Web / TV clients
+	activeMeta := it.Metadata
+	if playableItemID != itemID {
+		var epMetaRaw []byte
+		if epErr := a.db.QueryRow(r.Context(), `SELECT metadata FROM media_catalog WHERE jellyfin_item_id = $1`, playableItemID).Scan(&epMetaRaw); epErr == nil {
+			var parsedEpMeta map[string]any
+			if json.Unmarshal(epMetaRaw, &parsedEpMeta) == nil && parsedEpMeta != nil {
+				activeMeta = parsedEpMeta
+			}
+		}
+	}
+
+	clientProfile := parseClientProfileFromRequest(r)
+	mediaProfile := extractMediaProfileFromMetadata(activeMeta, r2Key)
+	if mediaProfile.DurationSeconds == 0 && activeEpisode != nil && activeEpisode.DurationSeconds > 0 {
+		mediaProfile.DurationSeconds = activeEpisode.DurationSeconds
+	}
+	decision := transcode.DecidePlayback(mediaProfile, clientProfile)
+	compatibleStreamURL := a.buildCompatibleStreamURL(playableItemID, r2Key, decision)
+
 	streamPayload := map[string]any{
-		"direct_stream_url": directR2URL,
-		"fallback_hls_url":  fallbackHLSVal,
-		"r2_key":            r2Key,
+		"recommended_mode":      decision.Mode,
+		"can_direct_play":       decision.CanDirectPlay,
+		"reason":                decision.Reason,
+		"direct_stream_url":     directR2URL,
+		"compatible_stream_url": compatibleStreamURL,
+		"fallback_hls_url":      fallbackHLSVal,
+		"r2_key":                r2Key,
+		"media_info":            mediaProfile,
+		"client_profile":        clientProfile,
 	}
 	if previewKey, ok := it.Metadata["PreviewKey"].(string); ok && strings.TrimSpace(previewKey) != "" {
 		if previewURL, perr := a.r2.PresignGet(r.Context(), previewKey, 4*time.Hour); perr == nil && previewURL != "" {

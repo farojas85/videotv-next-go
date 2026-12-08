@@ -10,7 +10,7 @@ Plataforma privada de streaming multimedia con identidad visual propia (*Midnigh
 - **Series, Temporadas y Catálogo Adultos (+18):** agrupación automática de episodios por serie, selector de temporadas y capítulos en detalle y reproductor, gestión de usuarios con privilegios de catálogo (`movies`, `series`, `adult` desactivado por defecto para todos) y **Modo Kids** con tema colorido y salida protegida con PIN.
 - **Estudio de Carga Admin (`/admin/upload`):** sidebar colapsable, zona Drag & Drop, cola múltiple a R2 con barra de progreso/velocidad/ETA/cancelar/reintentar, subida de póster con vista previa en vivo de tarjeta y tabla paginada con edición rápida.
 - **Base de datos:** PostgreSQL 16 (`deploy/init.sql` + migración incremental en `deploy/migrations/20261208_add_username_to_users.sql` y auto-migración idempotente al arrancar).
-- **Skills de Navegación Web:** documentadas en [docs/skills.md](docs/skills.md).
+- **Skills de Navegación Web y Compatibilidad de Códecs / TV:** documentadas en [docs/skills.md](docs/skills.md) y [docs/codecs-and-tv-compatibility.md](docs/codecs-and-tv-compatibility.md) (motor en 3 niveles `Direct Play R2` → `Remux rápido` → `Transcode universal H.264+AAC` para `.avi`/`.mkv`/`.mov` y negociación `?client=` para futuras apps de TV).
 
 ## Despliegue rápido con Docker
 

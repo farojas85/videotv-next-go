@@ -18,6 +18,8 @@ function fmtTime(sec: number): string {
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
+type ActiveMode = 'direct' | 'remux' | 'transcode' | 'hls';
+
 function WatchContent() {
   const params = useParams<{ itemId: string }>();
   const searchParams = useSearchParams();
@@ -28,6 +30,7 @@ function WatchContent() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const autoFallbackDoneRef = useRef(false);
 
   const episodeParam = searchParams.get('episode_id') || '';
   const [streamData, setStreamData] = useState<StreamResponse['data'] | null>(null);
@@ -37,10 +40,15 @@ function WatchContent() {
   const [retryTick, setRetryTick] = useState(0);
   const [selectedSeason, setSelectedSeason] = useState<number>(1);
 
+  // Playback mode & transcode seek offset
+  const [activeMode, setActiveMode] = useState<ActiveMode>('direct');
+  const [forceTranscode, setForceTranscode] = useState(false);
+  const [streamOffset, setStreamOffset] = useState(0);
+
   // Player controls state
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [rawVideoTime, setRawVideoTime] = useState(0);
+  const [rawDuration, setRawDuration] = useState(0);
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
   const [speed, setSpeed] = useState(1);
@@ -52,10 +60,21 @@ function WatchContent() {
     setLoading(true);
     setError('');
     setPlaybackError('');
+    autoFallbackDoneRef.current = false;
+    setForceTranscode(false);
     try {
-      const qs = episodeParam ? `?episode_id=${encodeURIComponent(episodeParam)}` : '';
-      const res = await apiFetch<StreamResponse>(`/api/stream/${params.itemId}${qs}`);
+      const qs = new URLSearchParams({ client: 'web' });
+      if (episodeParam) qs.set('episode_id', episodeParam);
+      const res = await apiFetch<StreamResponse>(`/api/stream/${params.itemId}?${qs.toString()}`);
       setStreamData(res.data);
+      const rec = (res.data.stream.recommended_mode || 'direct') as ActiveMode;
+      setActiveMode(rec);
+      const resumeAt = res.data.progress?.position_seconds || 0;
+      if (rec === 'remux' || rec === 'transcode') {
+        setStreamOffset(resumeAt > 5 ? resumeAt : 0);
+      } else {
+        setStreamOffset(0);
+      }
       if (res.data.active_episode?.season) {
         setSelectedSeason(res.data.active_episode.season);
       }
@@ -78,6 +97,20 @@ function WatchContent() {
   const activeEpisode = streamData?.active_episode ?? null;
   const nextEpisode = streamData?.next_episode ?? null;
   const playableItemId = streamData?.playable_item_id || streamData?.media.jellyfin_item_id || params.itemId;
+  const mediaInfo = streamData?.stream.media_info;
+  const isTranscoded = activeMode === 'remux' || activeMode === 'transcode';
+
+  const effectiveDuration = useMemo(() => {
+    if (!isTranscoded && Number.isFinite(rawDuration) && rawDuration > 0) {
+      return rawDuration;
+    }
+    if (mediaInfo?.duration_seconds && mediaInfo.duration_seconds > 0) {
+      return mediaInfo.duration_seconds;
+    }
+    return Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
+  }, [isTranscoded, rawDuration, mediaInfo?.duration_seconds]);
+
+  const displayTime = isTranscoded ? streamOffset + rawVideoTime : rawVideoTime;
 
   const availableSeasons = useMemo(() => {
     const set = new Set(episodes.map((ep) => ep.season || 1));
@@ -92,7 +125,10 @@ function WatchContent() {
   const saveProgress = useCallback(
     (paused: boolean) => {
       const video = videoRef.current;
-      if (!video || !video.duration) return;
+      if (!video) return;
+      const total = effectiveDuration;
+      const pos = isTranscoded ? streamOffset + video.currentTime : video.currentTime;
+      if (!total || total <= 0 || !Number.isFinite(pos)) return;
       const profileId = localStorage.getItem('videotv_profile_id');
       if (!profileId) return;
       apiFetch('/api/progress', {
@@ -100,33 +136,43 @@ function WatchContent() {
         body: JSON.stringify({
           profile_id: profileId,
           jellyfin_item_id: playableItemId,
-          position_seconds: Math.floor(video.currentTime),
-          percentage: Math.min(100, (video.currentTime / video.duration) * 100),
+          position_seconds: Math.floor(pos),
+          percentage: Math.min(100, (pos / total) * 100),
           is_paused: paused,
         }),
       }).catch(() => {});
     },
-    [playableItemId]
+    [playableItemId, effectiveDuration, isTranscoded, streamOffset]
   );
 
-  // Initialize HLS.js or native direct R2 playback
+  // Initialize playback source according to activeMode & streamOffset
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !streamData) return;
 
     setPlaybackError('');
-    const directUrl = streamData.stream.direct_stream_url;
-    const hlsUrl = streamData.stream.fallback_hls_url;
-    const sourceUrl = hlsUrl || directUrl;
-    const isHlsSource = sourceUrl.includes('.m3u8');
+    setRawVideoTime(0);
 
     hlsRef.current?.destroy();
     hlsRef.current = null;
 
+    let sourceUrl = streamData.stream.direct_stream_url;
+    if (isTranscoded && streamData.stream.compatible_stream_url) {
+      const sep = streamData.stream.compatible_stream_url.includes('?') ? '&' : '?';
+      const extra = new URLSearchParams();
+      if (streamOffset > 0) extra.set('start', String(Math.floor(streamOffset)));
+      if (forceTranscode || activeMode === 'transcode') extra.set('force', 'transcode');
+      const qs = extra.toString();
+      sourceUrl = qs ? `${streamData.stream.compatible_stream_url}${sep}${qs}` : streamData.stream.compatible_stream_url;
+    } else if (streamData.stream.fallback_hls_url) {
+      sourceUrl = streamData.stream.fallback_hls_url;
+    }
+
+    const isHlsSource = sourceUrl.includes('.m3u8');
     const resumeAt = streamData.progress?.position_seconds || 0;
 
     const applyResume = () => {
-      if (resumeAt > 5 && video.duration && resumeAt < video.duration - 10) {
+      if (!isTranscoded && resumeAt > 5 && video.duration && resumeAt < video.duration - 10) {
         video.currentTime = resumeAt;
       }
       video.play().catch(() => {});
@@ -146,11 +192,12 @@ function WatchContent() {
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           hls.recoverMediaError();
         } else {
-          setPlaybackError('No se pudo reproducir el flujo de video. Usa Reintentar.');
+          setPlaybackError('No se pudo reproducir el flujo HLS. Usa Reintentar.');
         }
       });
     } else {
       video.src = sourceUrl;
+      video.load();
       video.addEventListener('loadedmetadata', applyResume, { once: true });
     }
 
@@ -164,7 +211,7 @@ function WatchContent() {
       hlsRef.current?.destroy();
       hlsRef.current = null;
     };
-  }, [streamData, retryTick, saveProgress]);
+  }, [streamData, activeMode, forceTranscode, streamOffset, retryTick, isTranscoded, saveProgress]);
 
   const revealControls = useCallback(() => {
     setControlsVisible(true);
@@ -188,15 +235,26 @@ function WatchContent() {
     revealControls();
   }, [revealControls, saveProgress]);
 
-  const seekBy = useCallback(
-    (delta: number) => {
-      const v = videoRef.current;
-      if (!v) return;
-      v.currentTime = Math.min(Math.max(0, v.currentTime + delta), v.duration || Infinity);
-      setCurrentTime(v.currentTime);
+  const seekTo = useCallback(
+    (targetSeconds: number) => {
+      const clamped = Math.min(Math.max(0, targetSeconds), effectiveDuration || Infinity);
+      if (isTranscoded) {
+        setStreamOffset(Math.floor(clamped));
+        setRawVideoTime(0);
+      } else if (videoRef.current) {
+        videoRef.current.currentTime = clamped;
+        setRawVideoTime(clamped);
+      }
       revealControls();
     },
-    [revealControls]
+    [effectiveDuration, isTranscoded, revealControls]
+  );
+
+  const seekBy = useCallback(
+    (delta: number) => {
+      seekTo(displayTime + delta);
+    },
+    [displayTime, seekTo]
   );
 
   const toggleMute = useCallback(() => {
@@ -218,7 +276,7 @@ function WatchContent() {
     revealControls();
   }, [revealControls]);
 
-  // Keyboard shortcuts: Space, ArrowLeft, ArrowRight, F, M, Esc
+  // Keyboard shortcuts
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     const onKey = (e: KeyboardEvent) => {
@@ -252,6 +310,20 @@ function WatchContent() {
     };
   }, [togglePlay, seekBy, toggleFullscreen, toggleMute, router]);
 
+  function handleVideoError() {
+    // Automatic fallback to universal FFmpeg transcode if Direct Play or Remux fails in browser
+    if (streamData?.stream.compatible_stream_url && !autoFallbackDoneRef.current) {
+      autoFallbackDoneRef.current = true;
+      const resumePos = Math.floor(displayTime);
+      setStreamOffset(resumePos);
+      setForceTranscode(true);
+      setActiveMode('transcode');
+      toast.info('Formato no nativo detectado. Activando modo compatible (H.264 + AAC)...');
+      return;
+    }
+    setPlaybackError('No se pudo reproducir el video en este navegador. Intenta recargar o renovar el stream.');
+  }
+
   function selectEpisode(ep: EpisodeItem) {
     saveProgress(true);
     toast.info(`Reproduciendo T${ep.season}·E${ep.episode}: ${ep.title}`);
@@ -284,12 +356,12 @@ function WatchContent() {
     );
   }
 
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const progressPct = effectiveDuration > 0 ? Math.min(100, (displayTime / effectiveDuration) * 100) : 0;
 
   return (
     <main style={{ maxWidth: 1160, margin: '0 auto', padding: '1.25rem 1.5rem 3rem', display: 'grid', gap: '1.1rem' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
-        <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap', alignItems: 'center' }}>
           <Button variant="secondary" size="sm" onClick={() => router.back()}>
             ← Volver
           </Button>
@@ -298,11 +370,50 @@ function WatchContent() {
           </Button>
         </div>
 
-        {nextEpisode && (
-          <Button variant="primary" size="sm" onClick={() => selectEpisode(nextEpisode)}>
-            Siguiente: T{nextEpisode.season}·E{nextEpisode.episode} →
-          </Button>
-        )}
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          {mediaInfo?.container && (
+            <Badge tone="slate">
+              {mediaInfo.container.toUpperCase()}
+              {mediaInfo.video_codec ? ` · ${mediaInfo.video_codec.toUpperCase()}` : ''}
+              {mediaInfo.audio_codec ? ` / ${mediaInfo.audio_codec.toUpperCase()}` : ''}
+            </Badge>
+          )}
+          <Badge tone={activeMode === 'direct' ? 'teal' : 'amber'}>
+            {activeMode === 'direct'
+              ? 'Direct Play R2'
+              : activeMode === 'remux'
+                ? 'Remux Rápido MP4'
+                : 'Modo Compatible (H.264)'}
+          </Badge>
+
+          {streamData.stream.compatible_stream_url && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                if (activeMode === 'direct') {
+                  setStreamOffset(Math.floor(displayTime));
+                  setForceTranscode(true);
+                  setActiveMode('transcode');
+                  toast.info('Cambiando a Modo Compatible (H.264 + AAC)');
+                } else {
+                  setStreamOffset(0);
+                  setForceTranscode(false);
+                  setActiveMode('direct');
+                  toast.info('Intentando Direct Play desde R2');
+                }
+              }}
+            >
+              {activeMode === 'direct' ? 'Forzar Compatible' : 'Probar Directo'}
+            </Button>
+          )}
+
+          {nextEpisode && (
+            <Button variant="primary" size="sm" onClick={() => selectEpisode(nextEpisode)}>
+              Siguiente: T{nextEpisode.season}·E{nextEpisode.episode} →
+            </Button>
+          )}
+        </div>
       </div>
 
       <div>
@@ -317,7 +428,7 @@ function WatchContent() {
         )}
       </div>
 
-      {/* Pro Video Player Container */}
+      {/* Pro Video Player Container with stable 16:9 aspect ratio so overlays never clip */}
       <div
         ref={containerRef}
         onMouseMove={revealControls}
@@ -327,11 +438,17 @@ function WatchContent() {
         style={{
           position: 'relative',
           width: '100%',
+          aspectRatio: isFullscreen ? undefined : '16 / 9',
+          minHeight: isFullscreen ? '100vh' : 340,
+          maxHeight: isFullscreen ? '100vh' : '74vh',
           background: '#020617',
           borderRadius: isFullscreen ? 0 : 14,
           overflow: 'hidden',
           border: isFullscreen ? 'none' : '1px solid var(--vtv-border-strong)',
           boxShadow: 'var(--vtv-shadow-lg)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
         }}
       >
         <video
@@ -346,13 +463,13 @@ function WatchContent() {
             setIsPlaying(false);
             setControlsVisible(true);
           }}
-          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+          onTimeUpdate={(e) => setRawVideoTime(e.currentTarget.currentTime)}
+          onLoadedMetadata={(e) => setRawDuration(e.currentTarget.duration || 0)}
           onVolumeChange={(e) => {
             setVolume(e.currentTarget.volume);
             setMuted(e.currentTarget.muted);
           }}
-          onError={() => setPlaybackError('Se perdió la conexión o el formato del video no es compatible con este navegador.')}
+          onError={handleVideoError}
           onEnded={() => {
             saveProgress(true);
             if (nextEpisode) {
@@ -362,7 +479,8 @@ function WatchContent() {
           playsInline
           style={{
             width: '100%',
-            maxHeight: isFullscreen ? '100vh' : '74vh',
+            height: '100%',
+            objectFit: 'contain',
             display: 'block',
             background: '#000',
             cursor: 'pointer',
@@ -374,24 +492,26 @@ function WatchContent() {
             style={{
               position: 'absolute',
               inset: 0,
-              background: 'rgba(2, 6, 23, 0.85)',
+              background: 'rgba(2, 6, 23, 0.88)',
               display: 'grid',
               placeItems: 'center',
               padding: '1.5rem',
               zIndex: 15,
             }}
           >
-            <div className="vtv-card" style={{ maxWidth: 420, textAlign: 'center', display: 'grid', gap: '0.85rem' }}>
+            <div className="vtv-card" style={{ maxWidth: 440, textAlign: 'center', display: 'grid', gap: '0.85rem' }}>
               <strong>Problema de reproducción</strong>
               <span style={{ color: '#fda4af', fontSize: '0.88rem' }}>{playbackError}</span>
-              <div style={{ display: 'flex', justifyContent: 'center', gap: '0.6rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
                 <Button
                   onClick={() => {
                     setPlaybackError('');
+                    setForceTranscode(true);
+                    setActiveMode('transcode');
                     setRetryTick((t) => t + 1);
                   }}
                 >
-                  Reintentar stream
+                  Reintentar en Modo Compatible
                 </Button>
                 <Button variant="secondary" onClick={loadStream}>
                   Renovar URL R2
@@ -423,25 +543,24 @@ function WatchContent() {
             tabIndex={0}
             aria-label="Progreso de reproducción"
             aria-valuemin={0}
-            aria-valuemax={Math.round(duration)}
-            aria-valuenow={Math.round(currentTime)}
+            aria-valuemax={Math.round(effectiveDuration)}
+            aria-valuenow={Math.round(displayTime)}
             onMouseMove={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               const ratio = Math.min(Math.max((e.clientX - rect.left) / rect.width, 0), 1);
-              setHoverTime({ x: e.clientX - rect.left, time: ratio * duration });
+              setHoverTime({ x: e.clientX - rect.left, time: ratio * effectiveDuration });
             }}
             onMouseLeave={() => setHoverTime(null)}
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               const ratio = Math.min(Math.max((e.clientX - rect.left) / rect.width, 0), 1);
-              if (videoRef.current && duration > 0) {
-                videoRef.current.currentTime = ratio * duration;
-                setCurrentTime(ratio * duration);
+              if (effectiveDuration > 0) {
+                seekTo(ratio * effectiveDuration);
               }
             }}
             style={{ position: 'relative', height: 14, display: 'flex', alignItems: 'center', cursor: 'pointer' }}
           >
-            {hoverTime && duration > 0 && (
+            {hoverTime && effectiveDuration > 0 && (
               <div
                 style={{
                   position: 'absolute',
@@ -509,7 +628,7 @@ function WatchContent() {
               />
 
               <span className="font-mono" style={{ fontSize: '0.8rem', color: 'var(--vtv-text-secondary)' }}>
-                {fmtTime(currentTime)} / {fmtTime(duration)}
+                {fmtTime(displayTime)} / {effectiveDuration > 0 ? fmtTime(effectiveDuration) : '--:--'}
               </span>
             </div>
 
@@ -549,6 +668,7 @@ function WatchContent() {
       <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.78rem', color: 'var(--vtv-text-muted)' }}>
         <span>
           Atajos: <code>Espacio</code> Pausar · <code>←/→</code> ±10s · <code>F</code> Pantalla completa · <code>M</code> Silenciar
+          {streamData.stream.reason ? ` · ${streamData.stream.reason}` : ''}
         </span>
         <span className="font-mono">R2: {streamData.stream.r2_key}</span>
       </div>

@@ -109,6 +109,14 @@ export interface HomeResponse {
   };
 }
 
+export interface StreamMediaInfo {
+  container?: string;
+  video_codec?: string;
+  audio_codec?: string;
+  resolution?: string;
+  duration_seconds?: number;
+}
+
 export interface StreamResponse {
   status: string;
   data: {
@@ -118,9 +126,14 @@ export interface StreamResponse {
     episodes?: EpisodeItem[];
     next_episode?: EpisodeItem | null;
     stream: {
+      recommended_mode?: 'direct' | 'remux' | 'transcode' | 'hls';
+      can_direct_play?: boolean;
+      reason?: string;
       direct_stream_url: string;
+      compatible_stream_url?: string;
       fallback_hls_url?: string | null;
       r2_key: string;
+      media_info?: StreamMediaInfo;
     };
     progress: {
       position_seconds: number;

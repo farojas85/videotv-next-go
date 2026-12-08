@@ -69,6 +69,7 @@ func main() {
 
 	r.Route("/api", func(r chi.Router) {
 		r.Post("/auth/login", api.Login)
+		r.Get("/stream/{itemId}/transcode", api.TranscodeStream)
 
 		r.Group(func(r chi.Router) {
 			r.Use(api.RequireAuth)

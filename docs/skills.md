@@ -46,6 +46,10 @@ Este documento define las **7 skills de comportamiento y navegación web** aplic
 - **Redirección inteligente (`buildLoginRedirectUrl`):** si una sesión caduca o no existe token al visitar `/browse`, `/media/[itemId]`, `/watch/[itemId]`, `/profiles`, `/admin/upload` o `/admin/users`, se redirige a `/login?redirect=<ruta-original>`.
 - **Retorno tras autenticar (`login/page.tsx`):** una vez validado el `username` y contraseña, la app valida que `redirect` sea una ruta interna segura y devuelve al usuario exactamente donde estaba.
 
+## 8. Compatibilidad de Códecs y Preparación para Apps de TV
+- Consulta la guía completa y contrato de capacidades (`?client=web|androidtv|appletv|tizen|webos|roku`) en [docs/codecs-and-tv-compatibility.md](codecs-and-tv-compatibility.md).
+- Motor en 3 niveles (`direct` → `remux` → `transcode`) con auto-fallback en el reproductor web para soportar `.avi`, `.mkv`, `.mov`, `.webm` y `.mp4` sin bloquear la reproducción.
+
 ---
 
 **Desarrollado por Cristian Figueroa · Contacto: [933552905](tel:+51933552905) · [WhatsApp](https://wa.me/51933552905)**
