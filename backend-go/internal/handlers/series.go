@@ -28,7 +28,7 @@ type EpisodeDTO struct {
 	Overview        *string `json:"overview,omitempty"`
 	DurationSeconds int     `json:"duration_seconds,omitempty"`
 	RuntimeTicks    int64   `json:"runtime_ticks,omitempty"`
-	R2Key           string  `json:"r2_key"`
+	R2Key           string  `json:"-"`
 	ThumbnailURL    *string `json:"thumbnail_url,omitempty"`
 }
 
@@ -350,7 +350,7 @@ func collapseSeriesCatalog(items []MediaItem) []MediaItem {
 	return out
 }
 
-func (a *API) fetchSeriesEpisodesForItem(ctx context.Context, target MediaItem) ([]EpisodeDTO, error) {
+func (a *API) fetchSeriesEpisodesForItem(ctx context.Context, target MediaItem, perms CatalogPermissions, isKids bool) ([]EpisodeDTO, error) {
 	if target.Type != "Series" {
 		return []EpisodeDTO{}, nil
 	}
@@ -377,14 +377,24 @@ func (a *API) fetchSeriesEpisodesForItem(ctx context.Context, target MediaItem) 
 		}
 		_ = json.Unmarshal(gRaw, &it.Genres)
 		_ = json.Unmarshal(mRaw, &it.Metadata)
-		if seriesGroupKey(it) == targetGroup {
-			a.resolveItemImages(ctx, &it)
-			matched = append(matched, it)
+		if seriesGroupKey(it) != targetGroup {
+			continue
 		}
+		// Enforce per-episode Kids & catalog permissions so mixed-rating sibling rows cannot leak.
+		if allowed, _ := canProfileAccessMedia(perms, isKids, it.IsAdult, it.Type, it.Rating); !allowed {
+			continue
+		}
+		a.resolveItemImages(ctx, &it)
+		matched = append(matched, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	if len(matched) == 0 {
-		matched = append(matched, target)
+		if allowed, _ := canProfileAccessMedia(perms, isKids, target.IsAdult, target.Type, target.Rating); allowed {
+			matched = append(matched, target)
+		}
 	}
 
 	return buildSortedEpisodes(matched), nil
@@ -399,17 +409,25 @@ func (a *API) SeriesEpisodes(w http.ResponseWriter, r *http.Request) {
 	}
 
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
-	access, err := a.loadUserAccess(r.Context(), claims.UserID)
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "User not found."})
-		return
+	access, ok := getUserAccess(r.Context())
+	if !ok {
+		var err error
+		access, err = a.loadUserAccess(r.Context(), claims.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "User not found."})
+			return
+		}
 	}
 	if !access.IsActive() {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
 		return
 	}
 
-	_, _, isKids, _ := a.resolveProfile(r.Context(), claims.UserID, r)
+	_, _, isKids, err := a.resolveProfile(r.Context(), claims.UserID, r)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": "profile_required", "message": "Selecciona un perfil válido."})
+		return
+	}
 
 	var it MediaItem
 	var gRaw, mRaw []byte
@@ -435,7 +453,7 @@ func (a *API) SeriesEpisodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	episodes, err := a.fetchSeriesEpisodesForItem(r.Context(), it)
+	episodes, err := a.fetchSeriesEpisodesForItem(r.Context(), it, access.Permissions, isKids)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudieron cargar los episodios."})
 		return
@@ -630,14 +648,20 @@ func (a *API) AdminMergeOrRenameSeries(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(mRaw, &it.Metadata)
 
 		folder := extractSeriesFolder(it)
-		fallbackFolder := it.Title
+		fallbackFolder := strings.TrimSpace(it.Title)
 		if it.Year != nil && *it.Year > 0 {
-			fallbackFolder = fmt.Sprintf("%s (%d)", it.Title, *it.Year)
+			fallbackFolder = fmt.Sprintf("%s (%d)", strings.TrimSpace(it.Title), *it.Year)
 		}
 
-		if !sourceSet[strings.ToLower(folder)] &&
-			!sourceSet[strings.ToLower(fallbackFolder)] &&
-			!sourceSet[strings.ToLower(strings.TrimSpace(it.Title))] {
+		// Match by explicit folder name (or Title+Year fallback when folder is absent)
+		// to prevent accidentally merging a series with a remake of the same title.
+		matched := false
+		if folder != "" {
+			matched = sourceSet[strings.ToLower(folder)]
+		} else {
+			matched = sourceSet[strings.ToLower(fallbackFolder)]
+		}
+		if !matched {
 			continue
 		}
 
@@ -706,6 +730,11 @@ func (a *API) AdminMergeOrRenameSeries(w http.ResponseWriter, r *http.Request) {
 			genres:   gs,
 			meta:     it.Metadata,
 		})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Error leyendo capítulos de series."})
+		return
 	}
 	rows.Close()
 

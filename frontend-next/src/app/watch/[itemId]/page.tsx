@@ -79,6 +79,10 @@ function WatchContent() {
         setSelectedSeason(res.data.active_episode.season);
       }
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'profile_required') {
+        router.replace('/profiles');
+        return;
+      }
       if (err instanceof ApiError && err.status === 401) {
         router.replace(buildLoginRedirectUrl(`/watch/${params.itemId}${episodeParam ? `?episode_id=${episodeParam}` : ''}`));
         return;
@@ -386,7 +390,7 @@ function WatchContent() {
                 : 'Modo Compatible (H.264)'}
           </Badge>
 
-          {streamData.stream.compatible_stream_url && (
+          {streamData.stream.compatible_stream_url && (activeMode !== 'direct' || streamData.stream.allow_force_transcode) && (
             <Button
               variant="secondary"
               size="sm"
@@ -670,7 +674,6 @@ function WatchContent() {
           Atajos: <code>Espacio</code> Pausar · <code>←/→</code> ±10s · <code>F</code> Pantalla completa · <code>M</code> Silenciar
           {streamData.stream.reason ? ` · ${streamData.stream.reason}` : ''}
         </span>
-        <span className="font-mono">R2: {streamData.stream.r2_key}</span>
       </div>
 
       {episodes.length > 0 && (

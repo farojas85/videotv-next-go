@@ -197,6 +197,21 @@ export default function AdminUsersPage() {
     }
   }
 
+  async function unlockUserAccount(u: AdminUser) {
+    setBusyUserId(u.id);
+    try {
+      const res = await apiFetch<{ message?: string }>(`/api/admin/users/${u.id}/unlock`, {
+        method: 'POST',
+      });
+      toast.success(res.message || `Cuenta @${u.username} desbloqueada.`);
+      await fetchUsers();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudo desbloquear la cuenta.');
+    } finally {
+      setBusyUserId(null);
+    }
+  }
+
   async function confirmDeleteUser() {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -331,6 +346,7 @@ export default function AdminUsersPage() {
                           <Badge tone={u.subscription_status === 'active' ? 'teal' : 'rose'}>
                             {u.subscription_status === 'active' ? 'ACTIVO' : 'SUSPENDIDO'}
                           </Badge>
+                          {u.is_locked && <Badge tone="rose">BLOQUEADO</Badge>}
                         </div>
                       </td>
 
@@ -372,6 +388,11 @@ export default function AdminUsersPage() {
 
                       <td style={{ padding: '0.85rem 0.5rem', textAlign: 'right' }}>
                         <div style={{ display: 'inline-flex', gap: '0.45rem' }}>
+                          {u.is_locked && (
+                            <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => unlockUserAccount(u)}>
+                              Desbloquear
+                            </Button>
+                          )}
                           <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => openEditModal(u)}>
                             Editar
                           </Button>

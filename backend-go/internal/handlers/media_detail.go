@@ -103,7 +103,11 @@ func (a *API) MediaDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	profileID, _, isKids, _ := a.resolveProfile(r.Context(), claims.UserID, r)
+	profileID, _, isKids, err := a.resolveProfile(r.Context(), claims.UserID, r)
+	if err != nil || profileID == "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": "profile_required", "message": "Selecciona un perfil válido."})
+		return
+	}
 
 	var it MediaItem
 	var gRaw, mRaw []byte
@@ -135,7 +139,7 @@ func (a *API) MediaDetail(w http.ResponseWriter, r *http.Request) {
 
 	episodes := []EpisodeDTO{}
 	if it.Type == "Series" {
-		if eps, epsErr := a.fetchSeriesEpisodesForItem(r.Context(), it); epsErr == nil {
+		if eps, epsErr := a.fetchSeriesEpisodesForItem(r.Context(), it, access.Permissions, isKids); epsErr == nil {
 			episodes = eps
 			seasons := map[int]struct{}{}
 			for _, ep := range eps {

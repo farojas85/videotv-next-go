@@ -34,6 +34,10 @@ export default function BrowsePage() {
         document.documentElement.removeAttribute('data-theme');
       }
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'profile_required') {
+        router.replace('/profiles');
+        return;
+      }
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         router.replace(buildLoginRedirectUrl('/browse'));
         return;

@@ -252,12 +252,17 @@ func DecidePlayback(media MediaProfile, client ClientProfile) PlaybackDecision {
 }
 
 type StreamTokenPayload struct {
-	ItemID    string `json:"i"`
-	R2Key     string `json:"k"`
-	Mode      string `json:"m"`
-	VideoCopy bool   `json:"vc"`
-	AudioCopy bool   `json:"ac"`
-	Exp       int64  `json:"e"`
+	ItemID              string `json:"i"`
+	UserID              string `json:"u,omitempty"`
+	SessionVersion      int    `json:"sv,omitempty"`
+	ProfileID           string `json:"p,omitempty"`
+	IsKids              bool   `json:"kd,omitempty"`
+	R2Key               string `json:"k"`
+	Mode                string `json:"m"`
+	VideoCopy           bool   `json:"vc"`
+	AudioCopy           bool   `json:"ac"`
+	AllowForceTranscode bool   `json:"ft,omitempty"`
+	Exp                 int64  `json:"e"`
 }
 
 func SignStreamToken(secret string, payload StreamTokenPayload) string {
@@ -270,6 +275,9 @@ func SignStreamToken(secret string, payload StreamTokenPayload) string {
 }
 
 func VerifyStreamToken(secret, token string) (*StreamTokenPayload, error) {
+	if strings.TrimSpace(secret) == "" {
+		return nil, errors.New("stream token secret not configured")
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
 		return nil, errors.New("invalid stream token format")

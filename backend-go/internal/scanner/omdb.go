@@ -78,13 +78,13 @@ func (c *OMDBClient) Lookup(ctx context.Context, mediaType, title string, year i
 	rawURL := c.baseURL() + "/?" + params.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeHTTPTransportError("omdb", err)
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeHTTPTransportError("omdb", err)
 	}
 	defer resp.Body.Close()
 

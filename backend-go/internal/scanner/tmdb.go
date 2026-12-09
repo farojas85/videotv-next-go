@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -10,6 +11,17 @@ import (
 	"strings"
 	"time"
 )
+
+func sanitizeHTTPTransportError(provider string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return fmt.Errorf("%s request failed: %v", provider, ue.Err)
+	}
+	return fmt.Errorf("%s request failed", provider)
+}
 
 const (
 	defaultTMDBBaseURL      = "https://api.themoviedb.org/3"
@@ -274,13 +286,13 @@ func (c *TMDBClient) Lookup(ctx context.Context, mediaType, title string, year i
 func (c *TMDBClient) getJSON(ctx context.Context, rawURL string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err
+		return sanitizeHTTPTransportError("tmdb", err)
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return err
+		return sanitizeHTTPTransportError("tmdb", err)
 	}
 	defer resp.Body.Close()
 

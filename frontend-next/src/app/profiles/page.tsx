@@ -42,11 +42,25 @@ export default function ProfilesPage() {
     loadProfiles();
   }, [loadProfiles]);
 
-  function enterProfile(profile: Profile) {
-    localStorage.setItem('videotv_profile_id', profile.id);
-    localStorage.setItem('videotv_profile_is_kids', profile.is_kids ? '1' : '0');
-    toast.info(`Perfil activo: ${profile.name}`);
-    router.push('/browse');
+  async function enterProfile(profile: Profile, pinCode?: string) {
+    try {
+      const res = await apiFetch<{ token: string; profile: Profile }>(`/api/profiles/${profile.id}/select`, {
+        method: 'POST',
+        body: JSON.stringify(pinCode ? { pin: pinCode } : {}),
+      });
+      if (res.token) {
+        localStorage.setItem('videotv_token', res.token);
+      }
+      localStorage.setItem('videotv_profile_id', profile.id);
+      localStorage.setItem('videotv_profile_is_kids', profile.is_kids ? '1' : '0');
+      toast.info(`Perfil activo: ${profile.name}`);
+      router.push('/browse');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo activar el perfil';
+      setError(msg);
+      toast.error(msg);
+      throw err;
+    }
   }
 
   function selectProfile(profile: Profile) {
@@ -56,7 +70,7 @@ export default function ProfilesPage() {
       setError('');
       return;
     }
-    enterProfile(profile);
+    void enterProfile(profile).catch(() => {});
   }
 
   async function confirmPin(e: FormEvent) {
@@ -65,12 +79,8 @@ export default function ProfilesPage() {
     setError('');
     setVerifyingPin(true);
     try {
-      await apiFetch(`/api/profiles/${pinTarget.id}/verify-pin`, {
-        method: 'POST',
-        body: JSON.stringify({ pin }),
-      });
+      await enterProfile(pinTarget, pin);
       setPinTarget(null);
-      enterProfile(pinTarget);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PIN incorrecto');
     } finally {

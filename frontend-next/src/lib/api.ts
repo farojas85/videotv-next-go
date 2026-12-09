@@ -2,9 +2,15 @@ const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? '';
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  locked?: boolean;
+  retryAfterSeconds?: number;
+  constructor(message: string, status: number, opts?: { code?: string; locked?: boolean; retryAfterSeconds?: number }) {
     super(message);
     this.status = status;
+    this.code = opts?.code;
+    this.locked = opts?.locked;
+    this.retryAfterSeconds = opts?.retryAfterSeconds;
   }
 }
 
@@ -38,9 +44,25 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json().catch(() => ({}))) as T & { message?: string };
+  const data = (await res.json().catch(() => ({}))) as T & {
+    message?: string;
+    code?: string;
+    locked?: boolean;
+    retry_after_seconds?: number;
+  };
   if (!res.ok) {
-    throw new ApiError(data.message || `HTTP ${res.status}`, res.status);
+    const headerRetry = Number(res.headers.get('Retry-After') || 0);
+    const retryAfterSeconds =
+      typeof data.retry_after_seconds === 'number' && data.retry_after_seconds > 0
+        ? data.retry_after_seconds
+        : Number.isFinite(headerRetry) && headerRetry > 0
+          ? headerRetry
+          : undefined;
+    throw new ApiError(data.message || `HTTP ${res.status}`, res.status, {
+      code: data.code,
+      locked: data.locked,
+      retryAfterSeconds,
+    });
   }
   return data;
 }

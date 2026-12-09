@@ -66,15 +66,19 @@ type globalCatalogCache struct {
 }
 
 type API struct {
-	db           *pgxpool.Pool
-	cfg          config.Config
-	r2           *r2.Client
-	telemetry    *telemetry.WorkerPool
-	scanner      *scanner.Service
-	jellyfinSync *scanner.JellyfinSyncer
-	streamer     *transcode.Streamer
-	loginLimiter *auth.KeyLimiter
-	pinLimiter   *auth.KeyLimiter
+	db                  *pgxpool.Pool
+	cfg                 config.Config
+	r2                  *r2.Client
+	telemetry           *telemetry.WorkerPool
+	scanner             *scanner.Service
+	jellyfinSync        *scanner.JellyfinSyncer
+	streamer            *transcode.Streamer
+	loginLimiter        *auth.KeyLimiter
+	ipLoginLockout      *auth.LockoutGuard
+	unknownLoginLockout *auth.LockoutGuard
+	pinLimiter          *auth.KeyLimiter
+	pinLockout          *auth.LockoutGuard
+	transcodeLimiter    *auth.KeyLimiter
 
 	cacheMu sync.RWMutex
 	cache   map[string]globalCatalogCache
@@ -82,16 +86,20 @@ type API struct {
 
 func NewAPI(db *pgxpool.Pool, cfg config.Config, r2Client *r2.Client, tp *telemetry.WorkerPool, sc *scanner.Service, jfSync *scanner.JellyfinSyncer) *API {
 	return &API{
-		db:           db,
-		cfg:          cfg,
-		r2:           r2Client,
-		telemetry:    tp,
-		scanner:      sc,
-		jellyfinSync: jfSync,
-		streamer:     transcode.NewStreamer(cfg.FFmpegPath, 2, 2),
-		loginLimiter: auth.NewKeyLimiter(rate.Every(6*time.Second), 10),
-		pinLimiter:   auth.NewKeyLimiter(rate.Every(12*time.Second), 5),
-		cache:        make(map[string]globalCatalogCache),
+		db:                  db,
+		cfg:                 cfg,
+		r2:                  r2Client,
+		telemetry:           tp,
+		scanner:             sc,
+		jellyfinSync:        jfSync,
+		streamer:            transcode.NewStreamerWithPerUser(cfg.FFmpegPath, cfg.MaxTranscodeConcurrent, cfg.MaxTranscodePerUser, 2),
+		loginLimiter:        auth.NewKeyLimiter(rate.Every(6*time.Second), 10),
+		ipLoginLockout:      auth.NewLockoutGuard(15, 15*time.Minute, 60*time.Minute, 30*time.Minute),
+		unknownLoginLockout: auth.NewLockoutGuard(maxAccountLoginFailures, 15*time.Minute, 60*time.Minute, 30*time.Minute),
+		pinLimiter:          auth.NewKeyLimiter(rate.Every(12*time.Second), 5),
+		pinLockout:          auth.NewLockoutGuard(5, 15*time.Minute, 60*time.Minute, 30*time.Minute),
+		transcodeLimiter:    auth.NewKeyLimiter(rate.Every(15*time.Second), 4),
+		cache:               make(map[string]globalCatalogCache),
 	}
 }
 
@@ -120,6 +128,26 @@ func (a *API) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), claimsKey, claims)
+		if a.db != nil {
+			access, uerr := a.loadUserAccess(r.Context(), claims.UserID)
+			if uerr != nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Sesión inválida o usuario inexistente."})
+				return
+			}
+			if !access.IsActive() {
+				writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
+				return
+			}
+			tokenSV := claims.SessionVersion
+			if tokenSV <= 0 {
+				tokenSV = 1
+			}
+			if tokenSV != access.SessionVersion {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Tu sesión ha sido revocada. Inicia sesión nuevamente."})
+				return
+			}
+			ctx = context.WithValue(ctx, userAccessKey, access)
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -127,12 +155,20 @@ func (a *API) RequireAuth(next http.Handler) http.Handler {
 func (a *API) RequireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims, _ := r.Context().Value(claimsKey).(*auth.Claims)
-		if claims == nil {
+		if claims == nil || claims.IsKids {
 			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden."})
 			return
 		}
-		access, err := a.loadUserAccess(r.Context(), claims.UserID)
-		if err != nil || !access.IsAdmin || !access.IsActive() {
+		access, ok := getUserAccess(r.Context())
+		if !ok {
+			var err error
+			access, err = a.loadUserAccess(r.Context(), claims.UserID)
+			if err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden."})
+				return
+			}
+		}
+		if !access.IsAdmin || !access.IsActive() {
 			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden."})
 			return
 		}
@@ -141,8 +177,16 @@ func (a *API) RequireAdmin(next http.Handler) http.Handler {
 }
 
 func (a *API) Login(w http.ResponseWriter, r *http.Request) {
-	if !a.loginLimiter.Allow(r.RemoteAddr) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"status": "error", "message": "Demasiados intentos de inicio de sesión. Intenta nuevamente en unos segundos."})
+	clientIP := auth.ClientIPFromRequest(r)
+
+	if a.ipLoginLockout != nil {
+		if locked, rem := a.ipLoginLockout.Check(clientIP); locked {
+			writeTooManyRequests(w, fmt.Sprintf("Demasiados intentos fallidos desde tu red. Intenta nuevamente en %s.", formatRetryMinutes(rem)), rem)
+			return
+		}
+	}
+	if !a.loginLimiter.Allow(clientIP) {
+		writeTooManyRequests(w, "Demasiados intentos de inicio de sesión. Intenta nuevamente en unos segundos.", 10*time.Second)
 		return
 	}
 
@@ -163,17 +207,82 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unknownKey := clientIP + ":" + username
+	if a.unknownLoginLockout != nil {
+		if locked, rem := a.unknownLoginLockout.Check(unknownKey); locked {
+			writeTooManyRequests(w, fmt.Sprintf("Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intenta nuevamente en %s.", formatRetryMinutes(rem)), rem)
+			return
+		}
+	}
+
 	var id, name, dbUsername, passHash, subStatus string
 	var email *string
-	var isAdmin bool
+	var isAdmin, mustChangePassword bool
+	var sessionVersion, failedAttempts int
+	var lockedUntil *time.Time
 	var permsRaw []byte
 	err := a.db.QueryRow(r.Context(),
-		`SELECT id::text, name, username, email, password, subscription_status, is_admin, catalog_permissions
+		`SELECT id::text, name, username, email, password, subscription_status, is_admin,
+		        COALESCE(session_version, 1), COALESCE(failed_login_attempts, 0), locked_until,
+		        COALESCE(must_change_password, FALSE), catalog_permissions
 		 FROM users WHERE username = $1`,
 		username,
-	).Scan(&id, &name, &dbUsername, &email, &passHash, &subStatus, &isAdmin, &permsRaw)
+	).Scan(
+		&id, &name, &dbUsername, &email, &passHash, &subStatus, &isAdmin,
+		&sessionVersion, &failedAttempts, &lockedUntil, &mustChangePassword, &permsRaw,
+	)
 
-	if err != nil || !auth.VerifyBcrypt(body.Password, passHash) {
+	if err != nil {
+		// Equalize timing with a real cost-12 bcrypt check so non-existent usernames cannot be enumerated.
+		auth.DummyBcryptVerify(body.Password)
+		if a.ipLoginLockout != nil {
+			if locked, rem, _ := a.ipLoginLockout.RecordFailure(clientIP); locked {
+				writeTooManyRequests(w, fmt.Sprintf("Demasiados intentos fallidos desde tu red. Intenta nuevamente en %s.", formatRetryMinutes(rem)), rem)
+				return
+			}
+		}
+		if a.unknownLoginLockout != nil {
+			if locked, rem, _ := a.unknownLoginLockout.RecordFailure(unknownKey); locked {
+				writeTooManyRequests(w, fmt.Sprintf("Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intenta nuevamente en %s.", formatRetryMinutes(rem)), rem)
+				return
+			}
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Usuario o contraseña incorrectos"})
+		return
+	}
+
+	// Enforce persisted account lockout before running bcrypt.
+	if lockedUntil != nil && time.Now().Before(*lockedUntil) {
+		rem := time.Until(*lockedUntil)
+		writeTooManyRequests(w, fmt.Sprintf("Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intenta nuevamente en %s.", formatRetryMinutes(rem)), rem)
+		return
+	}
+
+	if !auth.VerifyBcrypt(body.Password, passHash) {
+		nextAttempts := failedAttempts + 1
+		lockDur := computeAccountLockoutDuration(nextAttempts)
+		if lockDur > 0 {
+			until := time.Now().Add(lockDur)
+			_, _ = a.db.Exec(r.Context(),
+				`UPDATE users SET failed_login_attempts = $1, locked_until = $2, last_failed_login_at = NOW(), updated_at = NOW() WHERE id = $3`,
+				nextAttempts, until, id,
+			)
+			if a.ipLoginLockout != nil {
+				_, _, _ = a.ipLoginLockout.RecordFailure(clientIP)
+			}
+			writeTooManyRequests(w, fmt.Sprintf("Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intenta nuevamente en %s.", formatRetryMinutes(lockDur)), lockDur)
+			return
+		}
+		_, _ = a.db.Exec(r.Context(),
+			`UPDATE users SET failed_login_attempts = $1, last_failed_login_at = NOW(), updated_at = NOW() WHERE id = $2`,
+			nextAttempts, id,
+		)
+		if a.ipLoginLockout != nil {
+			if locked, rem, _ := a.ipLoginLockout.RecordFailure(clientIP); locked {
+				writeTooManyRequests(w, fmt.Sprintf("Demasiados intentos fallidos desde tu red. Intenta nuevamente en %s.", formatRetryMinutes(rem)), rem)
+				return
+			}
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Usuario o contraseña incorrectos"})
 		return
 	}
@@ -183,8 +292,29 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Flag seeded admin accounts still using the known default password so the UI forces rotation.
+	if isAdmin && body.Password == knownSeededAdminPass {
+		mustChangePassword = true
+	}
+
+	// Reset failed attempt counters upon successful authentication.
+	if failedAttempts > 0 || lockedUntil != nil || (isAdmin && body.Password == knownSeededAdminPass) {
+		_, _ = a.db.Exec(r.Context(),
+			`UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_failed_login_at = NULL, must_change_password = $1, updated_at = NOW() WHERE id = $2`,
+			mustChangePassword, id,
+		)
+	}
+	if a.unknownLoginLockout != nil {
+		a.unknownLoginLockout.Reset(unknownKey)
+	}
+
 	ttl := tokenTTLForClient(body.Client, body.Remember)
-	tok, err := auth.SignToken(a.cfg.JWTSecret, id, dbUsername, isAdmin, ttl)
+	tok, err := auth.SignTokenWithOptions(a.cfg.JWTSecret, auth.TokenOptions{
+		UserID:         id,
+		Username:       dbUsername,
+		IsAdmin:        isAdmin,
+		SessionVersion: sessionVersion,
+	}, ttl)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo generar la sesión."})
 		return
@@ -193,17 +323,19 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 	perms := ParseCatalogPermissions(permsRaw)
 	profiles, _ := a.fetchUserProfiles(r.Context(), id)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":     "success",
-		"token":      tok,
-		"expires_in": int(ttl.Seconds()),
+		"status":               "success",
+		"token":                tok,
+		"expires_in":           int(ttl.Seconds()),
+		"must_change_password": mustChangePassword,
 		"user": map[string]any{
-			"id":                  id,
-			"name":                name,
-			"username":            dbUsername,
-			"email":               email,
-			"subscription_status": subStatus,
-			"is_admin":            isAdmin,
-			"catalog_permissions": perms,
+			"id":                   id,
+			"name":                 name,
+			"username":             dbUsername,
+			"email":                email,
+			"subscription_status":  subStatus,
+			"is_admin":             isAdmin,
+			"must_change_password": mustChangePassword,
+			"catalog_permissions":  perms,
 		},
 		"profiles": profiles,
 	})
@@ -211,10 +343,14 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) Me(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
-	access, err := a.loadUserAccess(r.Context(), claims.UserID)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Usuario no encontrado."})
-		return
+	access, ok := getUserAccess(r.Context())
+	if !ok {
+		var err error
+		access, err = a.loadUserAccess(r.Context(), claims.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+			return
+		}
 	}
 	if !access.IsActive() {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
@@ -222,15 +358,19 @@ func (a *API) Me(w http.ResponseWriter, r *http.Request) {
 	}
 	profiles, _ := a.fetchUserProfiles(r.Context(), claims.UserID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "success",
+		"status":               "success",
+		"must_change_password": access.MustChangePassword,
+		"active_profile_id":    claims.ProfileID,
+		"active_is_kids":       claims.IsKids,
 		"user": map[string]any{
-			"id":                  access.ID,
-			"name":                access.Name,
-			"username":            access.Username,
-			"email":               access.Email,
-			"subscription_status": access.SubscriptionStatus,
-			"is_admin":            access.IsAdmin,
-			"catalog_permissions": access.Permissions,
+			"id":                   access.ID,
+			"name":                 access.Name,
+			"username":             access.Username,
+			"email":                access.Email,
+			"subscription_status":  access.SubscriptionStatus,
+			"is_admin":             access.IsAdmin,
+			"must_change_password": access.MustChangePassword,
+			"catalog_permissions":  access.Permissions,
 		},
 		"profiles": profiles,
 	})
@@ -284,6 +424,10 @@ func (a *API) ListProfiles(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) CreateProfile(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	if claims.IsKids {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Debes salir del perfil infantil con PIN antes de crear perfiles."})
+		return
+	}
 	var body struct {
 		Name   string `json:"name"`
 		IsKids bool   `json:"is_kids"`
@@ -356,6 +500,10 @@ func (a *API) CreateProfile(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) DeleteProfile(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	if claims.IsKids {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Debes salir del perfil infantil con PIN antes de eliminar perfiles."})
+		return
+	}
 	profileID := chi.URLParam(r, "id")
 	var body struct {
 		CurrentPin string `json:"current_pin"`
@@ -385,8 +533,12 @@ func (a *API) DeleteProfile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Profile not found."})
 		return
 	}
-	if pinHash != nil && *pinHash != "" && !auth.VerifyBcrypt(body.CurrentPin, *pinHash) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Current PIN required."})
+	if status, msg, rem := a.verifyProfilePinWithLockout(claims.UserID, profileID, body.CurrentPin, pinHash); status != http.StatusOK {
+		if status == http.StatusTooManyRequests {
+			writeTooManyRequests(w, msg, rem)
+			return
+		}
+		writeJSON(w, status, map[string]string{"status": "error", "message": "Current PIN required."})
 		return
 	}
 
@@ -399,13 +551,11 @@ func (a *API) VerifyPin(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
 	profileID := chi.URLParam(r, "id")
 
-	if !a.pinLimiter.Allow(claims.UserID + ":" + profileID) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"status": "error", "message": "Too many PIN attempts."})
-		return
-	}
-
 	var body struct {
-		Pin string `json:"pin"`
+		Pin      string `json:"pin"`
+		Action   string `json:"action"` // "enter" (default) or "exit" (unlocks kids session)
+		Client   string `json:"client"`
+		Remember bool   `json:"remember"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Pin == "" {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "PIN required."})
@@ -413,16 +563,54 @@ func (a *API) VerifyPin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var pinHash *string
-	err := a.db.QueryRow(r.Context(), `SELECT pin FROM profiles WHERE id = $1 AND user_id = $2`, profileID, claims.UserID).Scan(&pinHash)
+	var isKids bool
+	err := a.db.QueryRow(r.Context(), `SELECT pin, is_kids FROM profiles WHERE id = $1 AND user_id = $2`, profileID, claims.UserID).Scan(&pinHash, &isKids)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Profile not found."})
 		return
 	}
-	if pinHash != nil && *pinHash != "" && !auth.VerifyBcrypt(body.Pin, *pinHash) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Invalid PIN."})
+	if status, msg, rem := a.verifyProfilePinWithLockout(claims.UserID, profileID, body.Pin, pinHash); status != http.StatusOK {
+		if status == http.StatusTooManyRequests {
+			writeTooManyRequests(w, msg, rem)
+			return
+		}
+		writeJSON(w, status, map[string]string{"status": "error", "message": msg})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "PIN verified."})
+
+	// Issue an updated server-signed JWT reflecting either entering the profile or exiting Kids lock.
+	access, ok := getUserAccess(r.Context())
+	sv := claims.SessionVersion
+	if ok {
+		sv = access.SessionVersion
+	}
+	nextProfileID := profileID
+	nextIsKids := isKids
+	if strings.EqualFold(strings.TrimSpace(body.Action), "exit") || (claims.ProfileID == profileID && claims.IsKids) {
+		// Exiting a Kids profile with its PIN unlocks profile selection
+		nextProfileID = ""
+		nextIsKids = false
+	}
+	ttl := tokenTTLForClient(body.Client, body.Remember)
+	tok, signErr := auth.SignTokenWithOptions(a.cfg.JWTSecret, auth.TokenOptions{
+		UserID:         claims.UserID,
+		Username:       claims.Username,
+		IsAdmin:        claims.IsAdmin,
+		SessionVersion: sv,
+		ProfileID:      nextProfileID,
+		IsKids:         nextIsKids,
+	}, ttl)
+	if signErr != nil {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "PIN verified."})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "success",
+		"message":    "PIN verified.",
+		"token":      tok,
+		"expires_in": int(ttl.Seconds()),
+	})
 }
 
 type resolvedProfile struct {
@@ -433,26 +621,73 @@ type resolvedProfile struct {
 	HasPin    bool
 }
 
+var errProfileSelectionRequired = errors.New("profile selection required")
+
 func (a *API) resolveProfileDetails(ctx context.Context, userID string, r *http.Request) (resolvedProfile, error) {
 	var p resolvedProfile
-	reqProfile := r.Header.Get("X-Profile-Id")
+	claims, _ := ctx.Value(claimsKey).(*auth.Claims)
+
+	// 1. Server-bound profile in JWT takes strict precedence (prevents client-side Kids bypass).
+	if claims != nil && strings.TrimSpace(claims.ProfileID) != "" {
+		err := a.db.QueryRow(ctx,
+			`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin
+			 FROM profiles WHERE id = $1 AND user_id = $2`,
+			claims.ProfileID, userID,
+		).Scan(&p.ID, &p.Name, &p.AvatarURL, &p.IsKids, &p.HasPin)
+		if err != nil {
+			return resolvedProfile{}, err
+		}
+		// Never downgrade Kids restriction if token claims Kids.
+		if claims.IsKids {
+			p.IsKids = true
+		}
+		return p, nil
+	}
+
+	// 2. For newly logged-in tokens not yet bound to a profile, honor explicit profile selector
+	//    only if it exists, belongs to the user, and does NOT require a PIN.
+	reqProfile := strings.TrimSpace(r.Header.Get("X-Profile-Id"))
 	if reqProfile == "" {
-		reqProfile = r.URL.Query().Get("profile_id")
+		reqProfile = strings.TrimSpace(r.URL.Query().Get("profile_id"))
 	}
 	if reqProfile != "" {
 		err := a.db.QueryRow(ctx,
-			`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin FROM profiles WHERE id = $1 AND user_id = $2`,
+			`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin
+			 FROM profiles WHERE id = $1 AND user_id = $2`,
 			reqProfile, userID,
 		).Scan(&p.ID, &p.Name, &p.AvatarURL, &p.IsKids, &p.HasPin)
-		if err == nil {
-			return p, nil
+		if err != nil {
+			return resolvedProfile{}, errProfileSelectionRequired
+		}
+		if p.HasPin && !p.IsKids {
+			return resolvedProfile{}, errProfileSelectionRequired
+		}
+		return p, nil
+	}
+
+	// 3. No profile bound and no profile header: fail closed if the account has multiple profiles
+	//    or if the sole profile is PIN-protected.
+	rows, err := a.db.Query(ctx,
+		`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin
+		 FROM profiles WHERE user_id = $1 ORDER BY created_at ASC LIMIT 2`,
+		userID,
+	)
+	if err != nil {
+		return resolvedProfile{}, err
+	}
+	defer rows.Close()
+
+	var found []resolvedProfile
+	for rows.Next() {
+		var cand resolvedProfile
+		if scanErr := rows.Scan(&cand.ID, &cand.Name, &cand.AvatarURL, &cand.IsKids, &cand.HasPin); scanErr == nil {
+			found = append(found, cand)
 		}
 	}
-	err := a.db.QueryRow(ctx,
-		`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin FROM profiles WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1`,
-		userID,
-	).Scan(&p.ID, &p.Name, &p.AvatarURL, &p.IsKids, &p.HasPin)
-	return p, err
+	if len(found) == 1 && !found[0].HasPin {
+		return found[0], nil
+	}
+	return resolvedProfile{}, errProfileSelectionRequired
 }
 
 func (a *API) resolveProfile(ctx context.Context, userID string, r *http.Request) (id, name string, isKids bool, err error) {
@@ -474,6 +709,10 @@ func (a *API) Home(w http.ResponseWriter, r *http.Request) {
 
 	prof, err := a.resolveProfileDetails(r.Context(), claims.UserID, r)
 	if err != nil {
+		if errors.Is(err, errProfileSelectionRequired) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": "profile_required", "message": "Selecciona un perfil para continuar."})
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "No profile found."})
 		return
 	}
@@ -639,39 +878,106 @@ func (a *API) getGlobalCatalog(ctx context.Context, isKids bool, perms CatalogPe
 		return collapsed, nil
 	}
 
-	featured, err := queryStandard("", "synced_at DESC", 200, 5)
-	if err != nil {
+	var (
+		newest      []MediaItem
+		trending    []MediaItem
+		recommended []MediaItem
+		adultItems  []MediaItem
+		movies      []MediaItem
+		series      []MediaItem
+	)
+	genresList := []string{"Acción", "Animación", "Comedia", "Drama", "Ciencia Ficción", "Terror", "Aventura", "Suspenso"}
+	genreResults := make([][]MediaItem, len(genresList))
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(6)
+
+	g.Go(func() error {
+		var err error
+		newest, err = queryStandard("", "synced_at DESC", 240, 16)
+		return err
+	})
+	g.Go(func() error {
+		trending, _ = queryStandard("", "COALESCE((metadata->>'VoteAverage')::float, 0) DESC, year DESC NULLS LAST, synced_at DESC", 240, 16)
+		return nil
+	})
+	g.Go(func() error {
+		recommended, _ = queryStandard("", "year DESC NULLS LAST, title ASC", 240, 16)
+		return nil
+	})
+	g.Go(func() error {
+		adultItems, _ = queryAdult(500, 40)
+		return nil
+	})
+	if perms.Movies {
+		g.Go(func() error {
+			movies, _ = queryStandard("type = 'Movie'", "year DESC NULLS LAST, synced_at DESC", 150, 40)
+			return nil
+		})
+	} else {
+		movies = []MediaItem{}
+	}
+	if perms.Series {
+		g.Go(func() error {
+			series, _ = queryStandard("type = 'Series'", "year DESC NULLS LAST, synced_at DESC", 1000, 40)
+			return nil
+		})
+	} else {
+		series = []MediaItem{}
+	}
+	for idx, gname := range genresList {
+		i := idx
+		genre := gname
+		g.Go(func() error {
+			_ = gctx
+			items, _ := queryStandard("genres @> '\""+genre+"\"'::jsonb", "year DESC NULLS LAST, synced_at DESC", 200, 12)
+			genreResults[i] = items
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
 		return globalCatalogCache{}, err
 	}
 
-	newest, _ := queryStandard("", "synced_at DESC", 240, 16)
-	trending, _ := queryStandard("", "COALESCE((metadata->>'VoteAverage')::float, 0) DESC, year DESC NULLS LAST, synced_at DESC", 240, 16)
-	recommended, _ := queryStandard("", "year DESC NULLS LAST, title ASC", 240, 16)
+	if movies == nil {
+		movies = []MediaItem{}
+	}
+	if series == nil {
+		series = []MediaItem{}
+	}
+	if trending == nil {
+		trending = []MediaItem{}
+	}
+	if newest == nil {
+		newest = []MediaItem{}
+	}
+	if recommended == nil {
+		recommended = []MediaItem{}
+	}
+	if adultItems == nil {
+		adultItems = []MediaItem{}
+	}
 
-	adultItems, _ := queryAdult(500, 40)
-	if len(featured) == 0 && len(adultItems) > 0 {
+	featured := []MediaItem{}
+	if len(newest) > 0 {
+		limit := len(newest)
+		if limit > 5 {
+			limit = 5
+		}
+		featured = append(featured, newest[:limit]...)
+	} else if len(adultItems) > 0 {
 		limit := len(adultItems)
 		if limit > 5 {
 			limit = 5
 		}
-		featured = append([]MediaItem(nil), adultItems[:limit]...)
+		featured = append(featured, adultItems[:limit]...)
 	}
 
-	movies := []MediaItem{}
-	if perms.Movies {
-		movies, _ = queryStandard("type = 'Movie'", "year DESC NULLS LAST, synced_at DESC", 150, 40)
-	}
-	series := []MediaItem{}
-	if perms.Series {
-		series, _ = queryStandard("type = 'Series'", "year DESC NULLS LAST, synced_at DESC", 1000, 40)
-	}
-
-	genresList := []string{"Acción", "Animación", "Comedia", "Drama", "Ciencia Ficción", "Terror", "Aventura", "Suspenso"}
 	byGenre := []map[string]any{}
-	for _, gname := range genresList {
-		items, _ := queryStandard("genres @> '\""+gname+"\"'::jsonb", "year DESC NULLS LAST, synced_at DESC", 200, 12)
-		if len(items) > 0 {
-			byGenre = append(byGenre, map[string]any{"genre": gname, "items": items})
+	for i, gname := range genresList {
+		if len(genreResults[i]) > 0 {
+			byGenre = append(byGenre, map[string]any{"genre": gname, "items": genreResults[i]})
 		}
 	}
 
@@ -768,6 +1074,39 @@ func (a *API) fetchMyList(ctx context.Context, profileID string, isKids bool, pe
 	return items, ids, nil
 }
 
+func selectSeriesEpisode(episodes []EpisodeDTO, itemID, requestedEpID string) (active *EpisodeDTO, next *EpisodeDTO) {
+	if len(episodes) == 0 {
+		return nil, nil
+	}
+	activeIdx := -1
+	if requestedEpID != "" {
+		for idx := range episodes {
+			if episodes[idx].JellyfinItemID == requestedEpID {
+				activeIdx = idx
+				break
+			}
+		}
+	}
+	if activeIdx == -1 {
+		for idx := range episodes {
+			if episodes[idx].JellyfinItemID == itemID {
+				activeIdx = idx
+				break
+			}
+		}
+	}
+	if activeIdx == -1 {
+		activeIdx = 0
+	}
+	epCopy := episodes[activeIdx]
+	active = &epCopy
+	if activeIdx+1 < len(episodes) {
+		nextCopy := episodes[activeIdx+1]
+		next = &nextCopy
+	}
+	return active, next
+}
+
 func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	itemID := chi.URLParam(r, "itemId")
 	if !itemIDRegex.MatchString(itemID) {
@@ -776,17 +1115,25 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
-	access, err := a.loadUserAccess(r.Context(), claims.UserID)
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "User not found."})
-		return
+	access, ok := getUserAccess(r.Context())
+	if !ok {
+		var err error
+		access, err = a.loadUserAccess(r.Context(), claims.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "User not found."})
+			return
+		}
 	}
 	if !access.IsActive() {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
 		return
 	}
 
-	profileID, _, isKids, _ := a.resolveProfile(r.Context(), claims.UserID, r)
+	profileID, _, isKids, err := a.resolveProfile(r.Context(), claims.UserID, r)
+	if err != nil || profileID == "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": "profile_required", "message": "Selecciona un perfil válido antes de reproducir."})
+		return
+	}
 
 	var it MediaItem
 	var gRaw, mRaw []byte
@@ -815,53 +1162,25 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	var activeEpisode *EpisodeDTO
 	var nextEpisode *EpisodeDTO
 	playableItemID := itemID
-	mediaPath, _ := it.Metadata["Path"].(string)
+	mediaPath := metadataString(it.Metadata, "Path")
 
 	if it.Type == "Series" {
-		if eps, epsErr := a.fetchSeriesEpisodesForItem(r.Context(), it); epsErr == nil && len(eps) > 0 {
+		if eps, epsErr := a.fetchSeriesEpisodesForItem(r.Context(), it, access.Permissions, isKids); epsErr == nil && len(eps) > 0 {
 			episodes = eps
 			requestedEpID := strings.TrimSpace(r.URL.Query().Get("episode_id"))
-			activeIdx := -1
-			if requestedEpID != "" {
-				for idx := range episodes {
-					if episodes[idx].JellyfinItemID == requestedEpID {
-						activeIdx = idx
-						break
-					}
+			activeEpisode, nextEpisode = selectSeriesEpisode(episodes, itemID, requestedEpID)
+			if activeEpisode != nil {
+				playableItemID = activeEpisode.JellyfinItemID
+				if activeEpisode.R2Key != "" {
+					mediaPath = activeEpisode.R2Key
 				}
-			}
-			if activeIdx == -1 {
-				for idx := range episodes {
-					if episodes[idx].JellyfinItemID == itemID {
-						activeIdx = idx
-						break
-					}
-				}
-			}
-			if activeIdx == -1 {
-				activeIdx = 0
-			}
-			epCopy := episodes[activeIdx]
-			activeEpisode = &epCopy
-			playableItemID = epCopy.JellyfinItemID
-			if epCopy.R2Key != "" {
-				mediaPath = epCopy.R2Key
-			}
-			if activeIdx+1 < len(episodes) {
-				nextCopy := episodes[activeIdx+1]
-				nextEpisode = &nextCopy
 			}
 		}
 	}
 
-	// Direct Cloudflare R2 Presigned GET URL (4h TTL, never exposes JELLYFIN_API_KEY)
-	if mediaPath == "" {
-		mediaPath = "movies/" + it.Title + "/" + it.Title + ".mp4"
-	}
 	r2Key := r2.KeyFromMediaPath(mediaPath)
-	directR2URL, err := a.r2.PresignGet(r.Context(), r2Key, 4*time.Hour)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"status": "error", "message": "Failed to sign R2 stream URL."})
+	if r2Key == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Archivo de video no disponible para este título."})
 		return
 	}
 
@@ -872,13 +1191,10 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		profileID, playableItemID,
 	).Scan(&posSec, &pct)
 
-	fallbackHLS, _ := it.Metadata["DemoHlsUrl"].(string)
-	if fallbackHLS == "" && a.cfg.JellyfinActive && a.cfg.JellyfinURL != "" && a.cfg.JellyfinAPIKey != "" {
-		fallbackHLS = strings.TrimRight(a.cfg.JellyfinURL, "/") + "/Videos/" + playableItemID + "/master.m3u8?MediaSourceId=" + playableItemID + "&api_key=" + a.cfg.JellyfinAPIKey
-	}
-	var fallbackHLSVal any = it.Metadata["DemoHlsUrl"]
-	if fallbackHLS != "" {
-		fallbackHLSVal = fallbackHLS
+	// Never embed JELLYFIN_API_KEY in client responses; only expose validated external DemoHlsUrl if configured.
+	var fallbackHLSVal any
+	if demoHLS := metadataString(it.Metadata, "DemoHlsUrl"); demoHLS != "" && validateHTTPURL(demoHLS) {
+		fallbackHLSVal = demoHLS
 	}
 
 	// Evaluate codec & container compatibility for Web / TV clients
@@ -899,16 +1215,32 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		mediaProfile.DurationSeconds = activeEpisode.DurationSeconds
 	}
 	decision := transcode.DecidePlayback(mediaProfile, clientProfile)
-	compatibleStreamURL := a.buildCompatibleStreamURL(playableItemID, r2Key, decision)
+
+	// Issue short-lived, user-bound, revocable stream tokens using isolated STREAM_TOKEN_SECRET.
+	// Allow force=transcode when direct play is unsupported, for admins, or for non-universal containers/codecs
+	// (e.g. MKV/HEVC on Android TV boxes that may need auto-fallback), while blocking abuse on standard H.264 MP4s.
+	isUniversalMP4 := strings.EqualFold(mediaProfile.Container, "mp4") &&
+		(mediaProfile.VideoCodec == "" || strings.EqualFold(mediaProfile.VideoCodec, "h264") || strings.EqualFold(mediaProfile.VideoCodec, "avc") || strings.EqualFold(mediaProfile.VideoCodec, "avc1"))
+	tokenCtx := streamTokenContext{
+		ItemID:              playableItemID,
+		UserID:              access.ID,
+		SessionVersion:      access.SessionVersion,
+		ProfileID:           profileID,
+		IsKids:              isKids,
+		R2Key:               r2Key,
+		AllowForceTranscode: !decision.CanDirectPlay || access.IsAdmin || !isUniversalMP4,
+	}
+	directStreamURL := a.buildDirectStreamURL(r, tokenCtx)
+	compatibleStreamURL := a.buildCompatibleStreamURL(tokenCtx, decision)
 
 	streamPayload := map[string]any{
 		"recommended_mode":      decision.Mode,
 		"can_direct_play":       decision.CanDirectPlay,
+		"allow_force_transcode": tokenCtx.AllowForceTranscode,
 		"reason":                decision.Reason,
-		"direct_stream_url":     directR2URL,
+		"direct_stream_url":     directStreamURL,
 		"compatible_stream_url": compatibleStreamURL,
 		"fallback_hls_url":      fallbackHLSVal,
-		"r2_key":                r2Key,
 		"media_info":            mediaProfile,
 		"client_profile":        clientProfile,
 	}
@@ -922,11 +1254,12 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		streamPayload["external_subtitles"] = extSubs
 	}
 	if previewKey, ok := it.Metadata["PreviewKey"].(string); ok && strings.TrimSpace(previewKey) != "" {
-		if previewURL, perr := a.r2.PresignGet(r.Context(), previewKey, 4*time.Hour); perr == nil && previewURL != "" {
+		if previewURL, perr := a.r2.PresignGet(r.Context(), previewKey, a.streamTokenTTL()); perr == nil && previewURL != "" {
 			streamPayload["preview_url"] = previewURL
 		}
 	}
 
+	it.Metadata = nil
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "success",
 		"data": map[string]any{
@@ -961,6 +1294,10 @@ func (a *API) UpdateProgress(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var owned bool
+	if claims.ProfileID != "" && body.ProfileID != claims.ProfileID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Profile mismatch for active session."})
+		return
+	}
 	_ = a.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM profiles WHERE id = $1 AND user_id = $2)`, body.ProfileID, claims.UserID).Scan(&owned)
 	if !owned {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Profile does not belong to user."})
@@ -1023,11 +1360,19 @@ func (a *API) ToggleMyList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if claims.ProfileID != "" && body.ProfileID != claims.ProfileID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Profile mismatch for active session."})
+		return
+	}
+
 	var isKids bool
 	err = a.db.QueryRow(r.Context(), `SELECT is_kids FROM profiles WHERE id = $1 AND user_id = $2`, body.ProfileID, claims.UserID).Scan(&isKids)
 	if err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden profile."})
 		return
+	}
+	if claims.IsKids {
+		isKids = true
 	}
 
 	var mediaType string
@@ -1221,6 +1566,10 @@ func (a *API) UpdateCatalogItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.PosterURL != nil && strings.TrimSpace(*body.PosterURL) != "" {
 		pu := strings.TrimSpace(*body.PosterURL)
+		if !validateHTTPURL(pu) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "La URL del póster debe usar http:// o https://."})
+			return
+		}
 		meta["PrimaryImageUrl"] = pu
 		meta["BackdropImageUrl"] = pu
 	}
@@ -1330,6 +1679,10 @@ func (a *API) IndexMediaItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Key) == "" {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Media key is required."})
+		return
+	}
+	if !validateHTTPURL(body.PosterURL) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "La URL del póster debe usar http:// o https://."})
 		return
 	}
 

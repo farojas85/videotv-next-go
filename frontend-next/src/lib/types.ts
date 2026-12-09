@@ -11,6 +11,7 @@ export interface User {
   email?: string | null;
   subscription_status: string;
   is_admin: boolean;
+  must_change_password?: boolean;
   catalog_permissions?: CatalogPermissions;
 }
 
@@ -49,7 +50,6 @@ export interface EpisodeItem {
   overview?: string | null;
   duration_seconds?: number;
   runtime_ticks?: number;
-  r2_key: string;
   thumbnail_url?: string | null;
 }
 
@@ -128,11 +128,11 @@ export interface StreamResponse {
     stream: {
       recommended_mode?: 'direct' | 'remux' | 'transcode' | 'hls';
       can_direct_play?: boolean;
+      allow_force_transcode?: boolean;
       reason?: string;
       direct_stream_url: string;
       compatible_stream_url?: string;
       fallback_hls_url?: string | null;
-      r2_key: string;
       media_info?: StreamMediaInfo;
     };
     progress: {
@@ -151,6 +151,10 @@ export interface AdminUser {
   subscription_status: 'active' | 'suspended' | string;
   catalog_permissions: CatalogPermissions;
   profiles_count: number;
+  failed_login_attempts?: number;
+  locked_until?: string | null;
+  is_locked?: boolean;
+  must_change_password?: boolean;
   created_at?: string | null;
 }
 
@@ -160,6 +164,7 @@ export interface AdminUsersSummary {
   suspended: number;
   admins: number;
   adult_enabled: number;
+  locked?: number;
 }
 
 export interface AdminUsersResponse {

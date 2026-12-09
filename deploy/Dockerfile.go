@@ -6,7 +6,9 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/videotv-api ./cmd/api
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates ffmpeg
+RUN apk add --no-cache ca-certificates ffmpeg \
+    && adduser -D -H -u 10001 appuser
 COPY --from=builder /out/videotv-api /usr/local/bin/videotv-api
+USER appuser
 EXPOSE 8080
 CMD ["videotv-api"]

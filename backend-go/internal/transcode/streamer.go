@@ -10,22 +10,48 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
-var ErrBusy = errors.New("servidor ocupado transcodificando otros streams; intenta en unos segundos")
+var (
+	ErrBusy     = errors.New("servidor ocupado transcodificando otros streams; intenta en unos segundos")
+	ErrUserBusy = errors.New("ya tienes una transcodificación activa; detén la anterior antes de iniciar otra")
+)
+
+const (
+	defaultWriteTimeout = 30 * time.Second
+	defaultMaxJobTime   = 4 * time.Hour
+)
 
 type Streamer struct {
 	FFmpegPath    string
 	ThreadsPerJob int
+	MaxPerUser    int
+	WriteTimeout  time.Duration
+	MaxJobTime    time.Duration
 	sem           chan struct{}
+
+	userMu     sync.Mutex
+	userActive map[string]int
 }
 
 func NewStreamer(ffmpegPath string, maxConcurrent, threadsPerJob int) *Streamer {
+	return NewStreamerWithPerUser(ffmpegPath, maxConcurrent, 1, threadsPerJob)
+}
+
+func NewStreamerWithPerUser(ffmpegPath string, maxConcurrent, maxPerUser, threadsPerJob int) *Streamer {
 	if strings.TrimSpace(ffmpegPath) == "" {
 		ffmpegPath = "ffmpeg"
 	}
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2
+	}
+	if maxPerUser <= 0 {
+		maxPerUser = 1
+	}
+	if maxPerUser > maxConcurrent {
+		maxPerUser = maxConcurrent
 	}
 	if threadsPerJob <= 0 {
 		threadsPerJob = 2
@@ -33,7 +59,53 @@ func NewStreamer(ffmpegPath string, maxConcurrent, threadsPerJob int) *Streamer 
 	return &Streamer{
 		FFmpegPath:    ffmpegPath,
 		ThreadsPerJob: threadsPerJob,
+		MaxPerUser:    maxPerUser,
+		WriteTimeout:  defaultWriteTimeout,
+		MaxJobTime:    defaultMaxJobTime,
 		sem:           make(chan struct{}, maxConcurrent),
+		userActive:    make(map[string]int),
+	}
+}
+
+func (s *Streamer) acquireSlot(userID string) (release func(), err error) {
+	if userID != "" {
+		s.userMu.Lock()
+		if s.userActive[userID] >= s.MaxPerUser {
+			s.userMu.Unlock()
+			return nil, ErrUserBusy
+		}
+		s.userActive[userID]++
+		s.userMu.Unlock()
+	}
+
+	select {
+	case s.sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-s.sem
+				if userID != "" {
+					s.userMu.Lock()
+					if s.userActive[userID] <= 1 {
+						delete(s.userActive, userID)
+					} else {
+						s.userActive[userID]--
+					}
+					s.userMu.Unlock()
+				}
+			})
+		}, nil
+	default:
+		if userID != "" {
+			s.userMu.Lock()
+			if s.userActive[userID] <= 1 {
+				delete(s.userActive, userID)
+			} else {
+				s.userActive[userID]--
+			}
+			s.userMu.Unlock()
+		}
+		return nil, ErrBusy
 	}
 }
 
@@ -92,18 +164,30 @@ func (s *Streamer) BuildFFmpegArgs(sourceURL string, startSeconds float64, mode 
 	return args
 }
 
-// Stream runs FFmpeg against the presigned R2 URL and pipes a live fragmented MP4 stream
-// directly to the HTTP response without writing any temporary files to disk.
+// Stream runs FFmpeg without per-user accounting (kept for compatibility).
 func (s *Streamer) Stream(ctx context.Context, w http.ResponseWriter, sourceURL string, startSeconds float64, mode string, videoCopy, audioCopy bool) error {
-	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
-	default:
-		return ErrBusy
+	return s.StreamForUser(ctx, w, "", sourceURL, startSeconds, mode, videoCopy, audioCopy)
+}
+
+// StreamForUser runs FFmpeg against the presigned R2 URL and pipes a live fragmented MP4 stream
+// directly to the HTTP response with global + per-user concurrency limits, bounded job duration,
+// and per-chunk write deadlines to prevent slow-reader slot starvation.
+func (s *Streamer) StreamForUser(ctx context.Context, w http.ResponseWriter, userID, sourceURL string, startSeconds float64, mode string, videoCopy, audioCopy bool) error {
+	release, err := s.acquireSlot(userID)
+	if err != nil {
+		return err
 	}
+	defer release()
+
+	maxDur := s.MaxJobTime
+	if maxDur <= 0 {
+		maxDur = defaultMaxJobTime
+	}
+	jobCtx, cancel := context.WithTimeout(ctx, maxDur)
+	defer cancel()
 
 	args := s.BuildFFmpegArgs(sourceURL, startSeconds, mode, videoCopy, audioCopy)
-	cmd := exec.CommandContext(ctx, s.FFmpegPath, args...)
+	cmd := exec.CommandContext(jobCtx, s.FFmpegPath, args...)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -121,29 +205,35 @@ func (s *Streamer) Stream(ctx context.Context, w http.ResponseWriter, sourceURL 
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	rc := http.NewResponseController(w)
+	writeTimeout := s.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultWriteTimeout
+	}
 	flusher, canFlush := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := stdout.Read(buf)
 		if n > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				_ = cmd.Process.Kill()
 				_ = cmd.Wait()
-				return nil // client disconnected
+				return nil // client disconnected or slow-reader write deadline exceeded
 			}
 			if canFlush {
 				flusher.Flush()
 			}
 		}
 		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) && ctx.Err() == nil {
+			if !errors.Is(readErr, io.EOF) && jobCtx.Err() == nil {
 				log.Printf("transcode read error: %v", readErr)
 			}
 			break
 		}
 	}
 
-	if err := cmd.Wait(); err != nil && ctx.Err() == nil {
+	if err := cmd.Wait(); err != nil && jobCtx.Err() == nil {
 		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
 			log.Printf("ffmpeg exited with error: %v (%s)", err, msg)
 		}

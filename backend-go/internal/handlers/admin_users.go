@@ -90,6 +90,11 @@ func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	stmts := []string{
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS catalog_permissions JSONB NULL`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(64)`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_login_attempts INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP NULL`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_failed_login_at TIMESTAMP NULL`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE users ALTER COLUMN email DROP NOT NULL`,
 		`UPDATE users
 		 SET username = 'admin'
@@ -131,6 +136,12 @@ func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_unique ON users (username)`,
 		`ALTER TABLE media_catalog ADD COLUMN IF NOT EXISTS is_adult BOOLEAN NOT NULL DEFAULT FALSE`,
 		`CREATE INDEX IF NOT EXISTS idx_media_catalog_is_adult ON media_catalog (is_adult)`,
+		`CREATE INDEX IF NOT EXISTS idx_media_catalog_adult_type_synced ON media_catalog (is_adult, type, synced_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_media_catalog_adult_type_year_synced ON media_catalog (is_adult, type, year DESC, synced_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_media_catalog_rating ON media_catalog (rating)`,
+		`CREATE INDEX IF NOT EXISTS idx_watch_history_profile_active ON watch_history (profile_id, completed, last_watched_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_my_list_profile_added ON my_list (profile_id, added_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_profiles_user_created ON profiles (user_id, created_at ASC)`,
 		`UPDATE media_catalog
 		 SET is_adult = TRUE
 		 WHERE is_adult = FALSE
@@ -149,13 +160,17 @@ func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 type userAccess struct {
-	ID                 string
-	Name               string
-	Username           string
-	Email              *string
-	IsAdmin            bool
-	SubscriptionStatus string
-	Permissions        CatalogPermissions
+	ID                  string
+	Name                string
+	Username            string
+	Email               *string
+	IsAdmin             bool
+	SubscriptionStatus  string
+	SessionVersion      int
+	MustChangePassword  bool
+	FailedLoginAttempts int
+	LockedUntil         *time.Time
+	Permissions         CatalogPermissions
 }
 
 func (u userAccess) IsActive() bool {
@@ -166,10 +181,15 @@ func (a *API) loadUserAccess(ctx context.Context, userID string) (userAccess, er
 	var u userAccess
 	var permsRaw []byte
 	err := a.db.QueryRow(ctx,
-		`SELECT id::text, name, username, email, is_admin, subscription_status, catalog_permissions
+		`SELECT id::text, name, username, email, is_admin, subscription_status,
+		        COALESCE(session_version, 1), COALESCE(must_change_password, FALSE),
+		        COALESCE(failed_login_attempts, 0), locked_until, catalog_permissions
 		 FROM users WHERE id = $1`,
 		userID,
-	).Scan(&u.ID, &u.Name, &u.Username, &u.Email, &u.IsAdmin, &u.SubscriptionStatus, &permsRaw)
+	).Scan(
+		&u.ID, &u.Name, &u.Username, &u.Email, &u.IsAdmin, &u.SubscriptionStatus,
+		&u.SessionVersion, &u.MustChangePassword, &u.FailedLoginAttempts, &u.LockedUntil, &permsRaw,
+	)
 	if err != nil {
 		return userAccess{}, err
 	}
@@ -188,12 +208,20 @@ func canProfileAccessMedia(perms CatalogPermissions, isKids bool, isAdult bool, 
 		return true, ""
 	}
 
-	if mediaType == "Movie" && !perms.Movies {
-		return false, "Tu cuenta no tiene privilegios para acceder al catálogo de películas."
+	switch mediaType {
+	case "Movie":
+		if !perms.Movies {
+			return false, "Tu cuenta no tiene privilegios para acceder al catálogo de películas."
+		}
+	case "Series":
+		if !perms.Series {
+			return false, "Tu cuenta no tiene privilegios para acceder al catálogo de series."
+		}
+	default:
+		// Fail closed on unknown media types
+		return false, "Tipo de contenido no autorizado."
 	}
-	if mediaType == "Series" && !perms.Series {
-		return false, "Tu cuenta no tiene privilegios para acceder al catálogo de series."
-	}
+
 	if isKids && (rating == nil || !contains(kidsRatings, *rating)) {
 		return false, "Contenido bloqueado por el filtro de control parental infantil."
 	}
@@ -201,33 +229,46 @@ func canProfileAccessMedia(perms CatalogPermissions, isKids bool, isAdult bool, 
 }
 
 type adminUserDTO struct {
-	ID                 string             `json:"id"`
-	Name               string             `json:"name"`
-	Username           string             `json:"username"`
-	Email              *string            `json:"email,omitempty"`
-	IsAdmin            bool               `json:"is_admin"`
-	SubscriptionStatus string             `json:"subscription_status"`
-	CatalogPermissions CatalogPermissions `json:"catalog_permissions"`
-	ProfilesCount      int                `json:"profiles_count"`
-	CreatedAt          *string            `json:"created_at,omitempty"`
+	ID                  string             `json:"id"`
+	Name                string             `json:"name"`
+	Username            string             `json:"username"`
+	Email               *string            `json:"email,omitempty"`
+	IsAdmin             bool               `json:"is_admin"`
+	SubscriptionStatus  string             `json:"subscription_status"`
+	CatalogPermissions  CatalogPermissions `json:"catalog_permissions"`
+	ProfilesCount       int                `json:"profiles_count"`
+	FailedLoginAttempts int                `json:"failed_login_attempts"`
+	LockedUntil         *string            `json:"locked_until,omitempty"`
+	IsLocked            bool               `json:"is_locked"`
+	MustChangePassword  bool               `json:"must_change_password"`
+	CreatedAt           *string            `json:"created_at,omitempty"`
 }
 
 func (a *API) fetchAdminUserByID(ctx context.Context, id string) (*adminUserDTO, error) {
 	var dto adminUserDTO
 	var permsRaw []byte
-	var createdAt *time.Time
+	var createdAt, lockedUntil *time.Time
 	err := a.db.QueryRow(ctx,
 		`SELECT u.id::text, u.name, u.username, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
 		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id) AS profiles_count,
+		        COALESCE(u.failed_login_attempts, 0), u.locked_until, COALESCE(u.must_change_password, FALSE),
 		        u.created_at
 		 FROM users u
 		 WHERE u.id = $1`,
 		id,
-	).Scan(&dto.ID, &dto.Name, &dto.Username, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw, &dto.ProfilesCount, &createdAt)
+	).Scan(
+		&dto.ID, &dto.Name, &dto.Username, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw,
+		&dto.ProfilesCount, &dto.FailedLoginAttempts, &lockedUntil, &dto.MustChangePassword, &createdAt,
+	)
 	if err != nil {
 		return nil, err
 	}
 	dto.CatalogPermissions = ParseCatalogPermissions(permsRaw)
+	if lockedUntil != nil && time.Now().Before(*lockedUntil) {
+		s := lockedUntil.UTC().Format(time.RFC3339)
+		dto.LockedUntil = &s
+		dto.IsLocked = true
+	}
 	if createdAt != nil {
 		s := createdAt.UTC().Format(time.RFC3339)
 		dto.CreatedAt = &s
@@ -242,6 +283,7 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.db.Query(r.Context(),
 		`SELECT u.id::text, u.name, u.username, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
 		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id) AS profiles_count,
+		        COALESCE(u.failed_login_attempts, 0), u.locked_until, COALESCE(u.must_change_password, FALSE),
 		        u.created_at
 		 FROM users u
 		 ORDER BY u.is_admin DESC, u.name ASC`,
@@ -256,16 +298,26 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 	filtered := []adminUserDTO{}
 	searchLower := strings.ToLower(search)
 
-	var activeCount, suspendedCount, adminCount, adultEnabledCount int
+	var activeCount, suspendedCount, adminCount, adultEnabledCount, lockedCount int
+	now := time.Now()
 
 	for rows.Next() {
 		var dto adminUserDTO
 		var permsRaw []byte
-		var createdAt *time.Time
-		if err := rows.Scan(&dto.ID, &dto.Name, &dto.Username, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw, &dto.ProfilesCount, &createdAt); err != nil {
+		var createdAt, lockedUntil *time.Time
+		if err := rows.Scan(
+			&dto.ID, &dto.Name, &dto.Username, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw,
+			&dto.ProfilesCount, &dto.FailedLoginAttempts, &lockedUntil, &dto.MustChangePassword, &createdAt,
+		); err != nil {
 			continue
 		}
 		dto.CatalogPermissions = ParseCatalogPermissions(permsRaw)
+		if lockedUntil != nil && now.Before(*lockedUntil) {
+			s := lockedUntil.UTC().Format(time.RFC3339)
+			dto.LockedUntil = &s
+			dto.IsLocked = true
+			lockedCount++
+		}
 		if createdAt != nil {
 			s := createdAt.UTC().Format(time.RFC3339)
 			dto.CreatedAt = &s
@@ -301,6 +353,7 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 			"suspended":     suspendedCount,
 			"admins":        adminCount,
 			"adult_enabled": adultEnabledCount,
+			"locked":        lockedCount,
 		},
 		"data": filtered,
 	})
@@ -443,6 +496,8 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		IsAdmin            *bool                    `json:"is_admin"`
 		SubscriptionStatus *string                  `json:"subscription_status"`
 		CatalogPermissions *CatalogPermissionsInput `json:"catalog_permissions"`
+		UnlockAccount      *bool                    `json:"unlock_account"`
+		MustChangePassword *bool                    `json:"must_change_password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "JSON inválido."})
@@ -517,6 +572,13 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	perms := NormalizeCatalogPermissions(body.CatalogPermissions, existing.Permissions)
 	permsJSON, _ := json.Marshal(perms)
 
+	revokeSessions := targetStatus != "active" || targetIsAdmin != existing.IsAdmin || existing.SubscriptionStatus != targetStatus
+	unlockNow := body.UnlockAccount != nil && *body.UnlockAccount
+	mustChange := existing.MustChangePassword
+	if body.MustChangePassword != nil {
+		mustChange = *body.MustChangePassword
+	}
+
 	if body.Password != nil && strings.TrimSpace(*body.Password) != "" {
 		if len(*body.Password) < 8 {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "La nueva contraseña debe tener al menos 8 caracteres."})
@@ -527,12 +589,18 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo cifrar la contraseña."})
 			return
 		}
+		// Changing password always revokes existing sessions and clears temporary lockouts.
+		if body.MustChangePassword == nil {
+			mustChange = false
+		}
 		_, err = a.db.Exec(r.Context(),
 			`UPDATE users
 			 SET name = $1, username = $2, email = $3, password = $4, is_admin = $5, subscription_status = $6,
-			     catalog_permissions = $7::jsonb, updated_at = NOW()
-			 WHERE id = $8`,
-			name, username, emailPtr, passHash, targetIsAdmin, targetStatus, string(permsJSON), targetID,
+			     catalog_permissions = $7::jsonb, session_version = COALESCE(session_version, 1) + 1,
+			     failed_login_attempts = 0, locked_until = NULL, last_failed_login_at = NULL,
+			     must_change_password = $8, updated_at = NOW()
+			 WHERE id = $9`,
+			name, username, emailPtr, passHash, targetIsAdmin, targetStatus, string(permsJSON), mustChange, targetID,
 		)
 		if err != nil {
 			var pgErr *pgconn.PgError
@@ -544,13 +612,30 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		_, err = a.db.Exec(r.Context(),
-			`UPDATE users
-			 SET name = $1, username = $2, email = $3, is_admin = $4, subscription_status = $5,
-			     catalog_permissions = $6::jsonb, updated_at = NOW()
-			 WHERE id = $7`,
-			name, username, emailPtr, targetIsAdmin, targetStatus, string(permsJSON), targetID,
-		)
+		svBump := 0
+		if revokeSessions {
+			svBump = 1
+		}
+		if unlockNow {
+			_, err = a.db.Exec(r.Context(),
+				`UPDATE users
+				 SET name = $1, username = $2, email = $3, is_admin = $4, subscription_status = $5,
+				     catalog_permissions = $6::jsonb, session_version = COALESCE(session_version, 1) + $7,
+				     failed_login_attempts = 0, locked_until = NULL, last_failed_login_at = NULL,
+				     must_change_password = $8, updated_at = NOW()
+				 WHERE id = $9`,
+				name, username, emailPtr, targetIsAdmin, targetStatus, string(permsJSON), svBump, mustChange, targetID,
+			)
+		} else {
+			_, err = a.db.Exec(r.Context(),
+				`UPDATE users
+				 SET name = $1, username = $2, email = $3, is_admin = $4, subscription_status = $5,
+				     catalog_permissions = $6::jsonb, session_version = COALESCE(session_version, 1) + $7,
+				     must_change_password = $8, updated_at = NOW()
+				 WHERE id = $9`,
+				name, username, emailPtr, targetIsAdmin, targetStatus, string(permsJSON), svBump, mustChange, targetID,
+			)
+		}
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -571,6 +656,31 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "success",
 		"message": "Usuario actualizado correctamente.",
+		"data":    dto,
+	})
+}
+
+// AdminUnlockUser handles POST /api/admin/users/{id}/unlock
+func (a *API) AdminUnlockUser(w http.ResponseWriter, r *http.Request) {
+	targetID := chi.URLParam(r, "id")
+	tag, err := a.db.Exec(r.Context(),
+		`UPDATE users
+		 SET failed_login_attempts = 0, locked_until = NULL, last_failed_login_at = NULL, updated_at = NOW()
+		 WHERE id = $1`,
+		targetID,
+	)
+	if err != nil || tag.RowsAffected() == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+		return
+	}
+	dto, err := a.fetchAdminUserByID(r.Context(), targetID)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "Cuenta desbloqueada correctamente."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"message": "Cuenta @" + dto.Username + " desbloqueada correctamente.",
 		"data":    dto,
 	})
 }

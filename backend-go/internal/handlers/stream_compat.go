@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"videotv-backend/internal/r2"
 	"videotv-backend/internal/transcode"
 )
 
@@ -54,32 +57,193 @@ func extractMediaProfileFromMetadata(meta map[string]any, r2Key string) transcod
 	}
 }
 
-// buildCompatibleStreamURL generates a signed, short-lived stream endpoint URL for <video> and TV players.
-func (a *API) buildCompatibleStreamURL(itemID, r2Key string, decision transcode.PlaybackDecision) string {
+func (a *API) streamTokenTTL() time.Duration {
+	mins := a.cfg.StreamURLTTLMinutes
+	if mins <= 0 {
+		mins = 60
+	}
+	return time.Duration(mins) * time.Minute
+}
+
+type streamTokenContext struct {
+	ItemID              string
+	UserID              string
+	SessionVersion      int
+	ProfileID           string
+	IsKids              bool
+	R2Key               string
+	AllowForceTranscode bool
+}
+
+// buildAbsoluteAPIURL constructs an absolute URL (https://host/path) when request Host is available,
+// preserving compatibility with native mobile/TV players (Flutter media_kit/ExoPlayer) that pass
+// direct_stream_url straight to the video engine without prepending BASE_URL.
+func (a *API) buildAbsoluteAPIURL(r *http.Request, relPath string) string {
+	if r == nil || strings.TrimSpace(r.Host) == "" {
+		return relPath
+	}
+	scheme := "http"
+	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto != "" {
+		scheme = strings.ToLower(proto)
+	} else if r.TLS != nil {
+		scheme = "https"
+	} else {
+		for _, o := range a.cfg.AllowedOrigins {
+			if u, err := url.Parse(strings.TrimSpace(o)); err == nil && strings.EqualFold(u.Host, r.Host) && u.Scheme != "" {
+				scheme = strings.ToLower(u.Scheme)
+				break
+			}
+		}
+	}
+	return scheme + "://" + r.Host + relPath
+}
+
+// buildDirectStreamURL creates a signed backend redirect URL so raw Cloudflare R2 presigned URLs
+// and internal bucket keys are never exposed in /api/stream/{itemId} JSON responses.
+func (a *API) buildDirectStreamURL(r *http.Request, sc streamTokenContext) string {
+	tok := transcode.SignStreamToken(a.cfg.EffectiveStreamSecret(), transcode.StreamTokenPayload{
+		ItemID:         sc.ItemID,
+		UserID:         sc.UserID,
+		SessionVersion: sc.SessionVersion,
+		ProfileID:      sc.ProfileID,
+		IsKids:         sc.IsKids,
+		R2Key:          sc.R2Key,
+		Mode:           "direct",
+		Exp:            time.Now().Add(a.streamTokenTTL()).Unix(),
+	})
+	rel := "/api/stream/" + url.PathEscape(sc.ItemID) + "/direct?st=" + url.QueryEscape(tok)
+	return a.buildAbsoluteAPIURL(r, rel)
+}
+
+// buildCompatibleStreamURL generates a signed, user-bound, short-lived stream endpoint URL for <video> and TV players.
+func (a *API) buildCompatibleStreamURL(sc streamTokenContext, decision transcode.PlaybackDecision) string {
 	mode := decision.Mode
 	videoCopy := decision.VideoCopy
 	audioCopy := decision.AudioCopy
 	if mode != "remux" && mode != "transcode" {
-		// Fallback URL always uses universal transcode if direct play fails on the client
 		mode = "transcode"
 		videoCopy = false
 		audioCopy = false
 	}
 
-	tok := transcode.SignStreamToken(a.cfg.JWTSecret, transcode.StreamTokenPayload{
-		ItemID:    itemID,
-		R2Key:     r2Key,
-		Mode:      mode,
-		VideoCopy: videoCopy,
-		AudioCopy: audioCopy,
-		Exp:       time.Now().Add(4 * time.Hour).Unix(),
+	tok := transcode.SignStreamToken(a.cfg.EffectiveStreamSecret(), transcode.StreamTokenPayload{
+		ItemID:              sc.ItemID,
+		UserID:              sc.UserID,
+		SessionVersion:      sc.SessionVersion,
+		ProfileID:           sc.ProfileID,
+		IsKids:              sc.IsKids,
+		R2Key:               sc.R2Key,
+		Mode:                mode,
+		VideoCopy:           videoCopy,
+		AudioCopy:           audioCopy,
+		AllowForceTranscode: sc.AllowForceTranscode,
+		Exp:                 time.Now().Add(a.streamTokenTTL()).Unix(),
 	})
 
-	return "/api/stream/" + url.PathEscape(itemID) + "/transcode?st=" + url.QueryEscape(tok)
+	return "/api/stream/" + url.PathEscape(sc.ItemID) + "/transcode?st=" + url.QueryEscape(tok)
+}
+
+// authorizeLiveStreamToken re-verifies user activity, session revocation, profile Kids lock,
+// catalog existence, and item permissions against PostgreSQL so revocations take effect immediately.
+func (a *API) authorizeLiveStreamToken(ctx context.Context, payload *transcode.StreamTokenPayload) (resolvedKey string, status int, msg string) {
+	if payload == nil || strings.TrimSpace(payload.UserID) == "" || strings.TrimSpace(payload.ItemID) == "" {
+		return "", http.StatusUnauthorized, "Invalid stream token."
+	}
+
+	access, err := a.loadUserAccess(ctx, payload.UserID)
+	if err != nil {
+		return "", http.StatusUnauthorized, "Sesión inválida."
+	}
+	if !access.IsActive() {
+		return "", http.StatusForbidden, "Tu cuenta se encuentra suspendida."
+	}
+	if payload.SessionVersion > 0 && payload.SessionVersion != access.SessionVersion {
+		return "", http.StatusUnauthorized, "Sesión revocada. Inicia sesión nuevamente."
+	}
+
+	isKids := payload.IsKids
+	if payload.ProfileID != "" {
+		var dbIsKids bool
+		if perr := a.db.QueryRow(ctx, `SELECT is_kids FROM profiles WHERE id = $1 AND user_id = $2`, payload.ProfileID, payload.UserID).Scan(&dbIsKids); perr != nil {
+			return "", http.StatusForbidden, "Perfil inválido."
+		}
+		if dbIsKids {
+			isKids = true
+		}
+	}
+
+	var mediaType string
+	var isAdult bool
+	var rating *string
+	var metaRaw []byte
+	err = a.db.QueryRow(ctx,
+		`SELECT type, is_adult, rating, metadata FROM media_catalog WHERE jellyfin_item_id = $1`,
+		payload.ItemID,
+	).Scan(&mediaType, &isAdult, &rating, &metaRaw)
+	if err != nil {
+		return "", http.StatusNotFound, "Contenido no disponible."
+	}
+
+	if allowed, denyMsg := canProfileAccessMedia(access.Permissions, isKids, isAdult, mediaType, rating); !allowed {
+		return "", http.StatusForbidden, denyMsg
+	}
+
+	var meta map[string]any
+	_ = json.Unmarshal(metaRaw, &meta)
+	dbKey := r2.KeyFromMediaPath(metadataString(meta, "Path"))
+	if dbKey == "" {
+		return "", http.StatusNotFound, "Archivo multimedia no encontrado."
+	}
+	// Never allow a forged or stale R2Key that does not match the catalog row's current path.
+	if payload.R2Key != "" && dbKey != payload.R2Key {
+		return "", http.StatusUnauthorized, "Token de stream desactualizado."
+	}
+
+	return dbKey, http.StatusOK, ""
+}
+
+// DirectStream handles GET /api/stream/{itemId}/direct?st=<signed-token>
+// Re-validates live permissions and redirects (302) straight to a short-lived Cloudflare R2 presigned URL
+// so video bytes still bypass the VPS (0% CPU/bandwidth) without exposing raw R2 URLs in API JSON.
+func (a *API) DirectStream(w http.ResponseWriter, r *http.Request) {
+	itemID := chi.URLParam(r, "itemId")
+	if !itemIDRegex.MatchString(itemID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "Invalid itemId."})
+		return
+	}
+
+	token := strings.TrimSpace(r.URL.Query().Get("st"))
+	if token == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Missing stream token."})
+		return
+	}
+
+	payload, err := transcode.VerifyStreamToken(a.cfg.EffectiveStreamSecret(), token)
+	if err != nil || payload.ItemID != itemID {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Invalid or expired stream token."})
+		return
+	}
+
+	r2Key, status, msg := a.authorizeLiveStreamToken(r.Context(), payload)
+	if status != http.StatusOK {
+		writeJSON(w, status, map[string]string{"status": "error", "message": msg})
+		return
+	}
+
+	signedURL, err := a.r2.PresignGet(r.Context(), r2Key, a.streamTokenTTL())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"status": "error", "message": "Failed to sign R2 stream URL."})
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	http.Redirect(w, r, signedURL, http.StatusFound)
 }
 
 // TranscodeStream handles GET /api/stream/{itemId}/transcode?st=<signed-token>&start=<seconds>
-// Streams live fragmented MP4 directly from R2 via FFmpeg with zero temp disk usage.
+// Streams live fragmented MP4 directly from R2 via FFmpeg with zero temp disk usage,
+// enforcing live DB authorization, per-user concurrency caps, and restricted force=transcode.
 func (a *API) TranscodeStream(w http.ResponseWriter, r *http.Request) {
 	if a.streamer == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error", "message": "Transcoder not initialized."})
@@ -87,15 +251,31 @@ func (a *API) TranscodeStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	itemID := chi.URLParam(r, "itemId")
+	if !itemIDRegex.MatchString(itemID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "Invalid itemId."})
+		return
+	}
+
 	token := strings.TrimSpace(r.URL.Query().Get("st"))
 	if token == "" {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Missing stream token."})
 		return
 	}
 
-	payload, err := transcode.VerifyStreamToken(a.cfg.JWTSecret, token)
-	if err != nil || payload.ItemID != itemID || strings.TrimSpace(payload.R2Key) == "" {
+	payload, err := transcode.VerifyStreamToken(a.cfg.EffectiveStreamSecret(), token)
+	if err != nil || payload.ItemID != itemID {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Invalid or expired stream token."})
+		return
+	}
+
+	r2Key, status, msg := a.authorizeLiveStreamToken(r.Context(), payload)
+	if status != http.StatusOK {
+		writeJSON(w, status, map[string]string{"status": "error", "message": msg})
+		return
+	}
+
+	if a.transcodeLimiter != nil && !a.transcodeLimiter.Allow(payload.UserID) {
+		writeTooManyRequests(w, "Demasiadas solicitudes de transcodificación. Intenta nuevamente en unos segundos.", 15*time.Second)
 		return
 	}
 
@@ -106,24 +286,29 @@ func (a *API) TranscodeStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sourceURL, err := a.r2.PresignGet(r.Context(), payload.R2Key, 4*time.Hour)
+	sourceURL, err := a.r2.PresignGet(r.Context(), r2Key, a.streamTokenTTL())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"status": "error", "message": "Failed to sign R2 source URL."})
 		return
 	}
 
-	// Allow optional force=transcode query param in case remux fails on a specific client
+	// Only allow force=transcode when explicitly permitted by the signed token (e.g. non-direct-play fallback or admin)
+	// so regular users cannot force expensive libx264 re-encoding on direct-playable files.
 	mode := payload.Mode
 	videoCopy := payload.VideoCopy
 	audioCopy := payload.AudioCopy
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "transcode") {
+		if !payload.AllowForceTranscode {
+			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "La transcodificación forzada no está permitida para este video."})
+			return
+		}
 		mode = "transcode"
 		videoCopy = false
 		audioCopy = false
 	}
 
-	if err := a.streamer.Stream(r.Context(), w, sourceURL, startSeconds, mode, videoCopy, audioCopy); err != nil {
-		if errors.Is(err, transcode.ErrBusy) {
+	if err := a.streamer.StreamForUser(r.Context(), w, payload.UserID, sourceURL, startSeconds, mode, videoCopy, audioCopy); err != nil {
+		if errors.Is(err, transcode.ErrBusy) || errors.Is(err, transcode.ErrUserBusy) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error", "message": err.Error()})
 			return
 		}

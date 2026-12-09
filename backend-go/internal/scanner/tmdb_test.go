@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -140,6 +141,21 @@ func TestTMDBClient_Lookup(t *testing.T) {
 		meta, err := noKey.Lookup(context.Background(), "Movie", "Inception", 2010)
 		if err != nil || meta != nil {
 			t.Fatalf("expected (nil, nil), got (%+v, %v)", meta, err)
+		}
+	})
+
+	t.Run("transport error never leaks API key", func(t *testing.T) {
+		secretKey := "SUPER_SECRET_TMDB_KEY_987654"
+		broken := &TMDBClient{
+			APIKey:  secretKey,
+			BaseURL: "http://127.0.0.1:1",
+		}
+		_, err := broken.Lookup(context.Background(), "Movie", "Inception", 2010)
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		if strings.Contains(err.Error(), secretKey) {
+			t.Fatalf("TMDB transport error leaked API key: %v", err)
 		}
 	})
 }

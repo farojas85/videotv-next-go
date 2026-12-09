@@ -4,7 +4,9 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"net/url"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"videotv-backend/internal/auth"
 	"videotv-backend/internal/config"
 	"videotv-backend/internal/handlers"
 	"videotv-backend/internal/r2"
@@ -21,6 +24,9 @@ import (
 
 func main() {
 	cfg := config.Load()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("invalid security configuration: %v", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -56,11 +62,14 @@ func main() {
 	jellyfinSyncer := scanner.NewJellyfinSyncer(cfg.JellyfinURL, cfg.JellyfinAPIKey, catalogStore)
 
 	api := handlers.NewAPI(pool, cfg, r2Client, tp, mediaScanner, jellyfinSyncer)
+	proxyResolver := auth.NewTrustedProxyResolver(cfg.TrustedProxies)
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.RealIP)
-	r.Use(corsMiddleware)
+	r.Use(proxyResolver.Middleware)
+	r.Use(securityHeadersMiddleware)
+	r.Use(newCORSMiddleware(cfg.AllowedOrigins))
+	r.Use(maxBodySizeMiddleware(1 << 20)) // 1 MB JSON body limit
 
 	r.Get("/up", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -70,6 +79,7 @@ func main() {
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/info", api.ServerInfo)
 		r.Post("/auth/login", api.Login)
+		r.Get("/stream/{itemId}/direct", api.DirectStream)
 		r.Get("/stream/{itemId}/transcode", api.TranscodeStream)
 
 		r.Group(func(r chi.Router) {
@@ -77,8 +87,11 @@ func main() {
 
 			r.Get("/auth/user", api.Me)
 			r.Post("/auth/refresh", api.RefreshToken)
+			r.Post("/auth/change-password", api.ChangePassword)
+			r.Post("/auth/logout-all", api.LogoutAll)
 			r.Get("/profiles", api.ListProfiles)
 			r.Post("/profiles", api.CreateProfile)
+			r.Post("/profiles/{id}/select", api.SelectProfile)
 			r.Put("/profiles/{id}", api.UpdateProfile)
 			r.Delete("/profiles/{id}", api.DeleteProfile)
 			r.Post("/profiles/{id}/verify-pin", api.VerifyPin)
@@ -115,6 +128,7 @@ func main() {
 				r.Get("/", api.AdminListUsers)
 				r.Post("/", api.AdminCreateUser)
 				r.Put("/{id}", api.AdminUpdateUser)
+				r.Post("/{id}/unlock", api.AdminUnlockUser)
 				r.Delete("/{id}", api.AdminDeleteUser)
 			})
 		})
@@ -124,6 +138,10 @@ func main() {
 		Addr:              ":" + cfg.Port,
 		Handler:           r,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		// WriteTimeout is intentionally 0 so long FFmpeg streams are not cut globally;
+		// transcode.Streamer enforces a per-chunk 30s write deadline instead.
 	}
 
 	go func() {
@@ -139,19 +157,72 @@ func main() {
 	_ = srv.Shutdown(shutdownCtx)
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
+func securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Profile-Id")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		}
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func maxBodySizeMiddleware(maxBytes int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func newCORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
+	allowedSet := make(map[string]bool, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		clean := strings.TrimRight(strings.ToLower(strings.TrimSpace(o)), "/")
+		if clean != "" {
+			allowedSet[clean] = true
+		}
+	}
+
+	isAllowed := func(origin string, r *http.Request) bool {
+		clean := strings.TrimRight(strings.ToLower(strings.TrimSpace(origin)), "/")
+		if clean == "" {
+			return false
+		}
+		if allowedSet[clean] {
+			return true
+		}
+		// Always permit exact same-origin requests matching the incoming Host header.
+		if parsed, err := url.Parse(clean); err == nil && parsed.Host != "" && strings.EqualFold(parsed.Host, r.Host) {
+			return true
+		}
+		return false
+	}
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			if origin != "" {
+				w.Header().Add("Vary", "Origin")
+				if isAllowed(origin, r) {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Profile-Id")
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+					w.Header().Set("Access-Control-Max-Age", "600")
+				}
+			}
+			if r.Method == http.MethodOptions {
+				if origin != "" && !isAllowed(origin, r) {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }

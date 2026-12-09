@@ -166,10 +166,15 @@ export function Navbar({
     setVerifyingKidsPin(true);
     setKidsPinError('');
     try {
-      await apiFetch(`/api/profiles/${profile.id}/verify-pin`, {
+      const res = await apiFetch<{ token?: string }>(`/api/profiles/${profile.id}/verify-pin`, {
         method: 'POST',
-        body: JSON.stringify({ pin: kidsPin }),
+        body: JSON.stringify({ pin: kidsPin, action: 'exit' }),
       });
+      if (res.token) {
+        localStorage.setItem('videotv_token', res.token);
+      }
+      localStorage.removeItem('videotv_profile_id');
+      localStorage.removeItem('videotv_profile_is_kids');
       setKidsExitOpen(false);
       document.documentElement.removeAttribute('data-theme');
       toast.info('Saliendo del Modo Kids');

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -149,6 +150,21 @@ func TestOMDBClient_Lookup(t *testing.T) {
 		meta, err := client.Lookup(context.Background(), "Movie", "Server Error", 2024)
 		if err == nil || meta != nil {
 			t.Fatalf("expected error on 502 status, got (%+v, %v)", meta, err)
+		}
+	})
+
+	t.Run("transport error never leaks API key", func(t *testing.T) {
+		secretKey := "SUPER_SECRET_OMDB_KEY_123456"
+		broken := &OMDBClient{
+			APIKey:  secretKey,
+			BaseURL: "http://127.0.0.1:1",
+		}
+		_, err := broken.Lookup(context.Background(), "Movie", "Inception", 2010)
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		if strings.Contains(err.Error(), secretKey) {
+			t.Fatalf("OMDb transport error leaked API key: %v", err)
 		}
 	})
 }

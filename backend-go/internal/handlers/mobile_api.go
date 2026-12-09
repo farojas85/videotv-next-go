@@ -66,7 +66,14 @@ func (a *API) RefreshToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ttl := tokenTTLForClient(body.Client, body.Remember)
-	tok, err := auth.SignToken(a.cfg.JWTSecret, access.ID, access.Username, access.IsAdmin, ttl)
+	tok, err := auth.SignTokenWithOptions(a.cfg.JWTSecret, auth.TokenOptions{
+		UserID:         access.ID,
+		Username:       access.Username,
+		IsAdmin:        access.IsAdmin,
+		SessionVersion: access.SessionVersion,
+		ProfileID:      claims.ProfileID,
+		IsKids:         claims.IsKids,
+	}, ttl)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo renovar la sesión."})
 		return
@@ -93,6 +100,10 @@ func (a *API) RefreshToken(w http.ResponseWriter, r *http.Request) {
 // UpdateProfile handles PUT /api/profiles/{id}
 func (a *API) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
+	if claims.IsKids {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Debes salir del perfil infantil con PIN antes de editar perfiles."})
+		return
+	}
 	profileID := chi.URLParam(r, "id")
 
 	var body struct {
@@ -121,11 +132,17 @@ func (a *API) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If profile has a PIN and user wants to modify PIN or disable kids mode, require current_pin
+	// If profile has a PIN and user wants to modify PIN or disable kids mode, require current_pin with lockout protection
 	needsPinCheck := curPinHash != nil && *curPinHash != "" && (body.NewPin != nil || (body.IsKids != nil && curIsKids && !*body.IsKids))
-	if needsPinCheck && !auth.VerifyBcrypt(body.CurrentPin, *curPinHash) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Current PIN required."})
-		return
+	if needsPinCheck {
+		if status, msg, rem := a.verifyProfilePinWithLockout(claims.UserID, profileID, body.CurrentPin, curPinHash); status != http.StatusOK {
+			if status == http.StatusTooManyRequests {
+				writeTooManyRequests(w, msg, rem)
+				return
+			}
+			writeJSON(w, status, map[string]string{"status": "error", "message": "Current PIN required."})
+			return
+		}
 	}
 
 	if body.Name != nil {
@@ -144,6 +161,10 @@ func (a *API) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 		if trimmed == "" {
 			curAvatar = nil
 		} else {
+			if !validateHTTPURL(trimmed) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "La URL del avatar debe usar http:// o https://."})
+				return
+			}
 			curAvatar = &trimmed
 		}
 	}
@@ -433,7 +454,7 @@ func (a *API) SearchCatalog(w http.ResponseWriter, r *http.Request) {
 }
 
 type ExternalSubtitleDTO struct {
-	Key      string `json:"key"`
+	Key      string `json:"-"`
 	Language string `json:"language"`
 	Format   string `json:"format"`
 	URL      string `json:"url"`
@@ -447,13 +468,17 @@ func (a *API) resolveExternalSubtitles(ctx context.Context, meta map[string]any)
 	if !ok || len(raw) == 0 {
 		return nil
 	}
+	ttl := time.Duration(a.cfg.StreamURLTTLMinutes) * time.Minute
+	if ttl <= 0 {
+		ttl = 60 * time.Minute
+	}
 	out := make([]ExternalSubtitleDTO, 0, len(raw))
 	for _, entry := range raw {
 		key, ok := entry.(string)
 		if !ok || strings.TrimSpace(key) == "" {
 			continue
 		}
-		signed, err := a.r2.PresignGet(ctx, key, 4*time.Hour)
+		signed, err := a.r2.PresignGet(ctx, key, ttl)
 		if err != nil || signed == "" {
 			continue
 		}
