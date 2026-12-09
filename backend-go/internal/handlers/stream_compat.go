@@ -163,11 +163,15 @@ func (a *API) authorizeLiveStreamToken(ctx context.Context, payload *transcode.S
 
 	isKids := payload.IsKids
 	if payload.ProfileID != "" {
-		var dbIsKids bool
-		if perr := a.db.QueryRow(ctx, `SELECT is_kids FROM profiles WHERE id = $1 AND user_id = $2`, payload.ProfileID, payload.UserID).Scan(&dbIsKids); perr != nil {
+		allProfiles, perr := a.fetchAllUserProfileRows(ctx, payload.UserID)
+		if perr != nil {
 			return "", http.StatusForbidden, "Perfil inválido."
 		}
-		if dbIsKids {
+		profRow, allowed, _, denyMsg := evaluateProfileAccess(allProfiles, payload.ProfileID, access.MaxProfiles, access.AllowKidsProfile)
+		if !allowed {
+			return "", http.StatusForbidden, denyMsg
+		}
+		if profRow.IsKids {
 			isKids = true
 		}
 	}

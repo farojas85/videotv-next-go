@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS users (
     locked_until TIMESTAMP NULL,
     last_failed_login_at TIMESTAMP NULL,
     must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
+    max_profiles INTEGER NOT NULL DEFAULT 1 CHECK (max_profiles >= 1 AND max_profiles <= 5),
+    allow_kids_profile BOOLEAN NOT NULL DEFAULT FALSE,
     catalog_permissions JSONB NULL,
     settings JSONB NULL,
     remember_token VARCHAR(100) NULL,
@@ -98,13 +100,12 @@ DECLARE
 BEGIN
     SELECT id INTO v_user_id FROM users WHERE username = 'admin' OR email = 'admin@videotv.app' LIMIT 1;
     IF v_user_id IS NULL THEN
-        INSERT INTO users (id, name, username, email, password, subscription_status, is_admin, must_change_password, settings, created_at, updated_at)
-        VALUES (gen_random_uuid(), 'Admin VideoTV', 'admin', 'admin@videotv.app', crypt('admin123456', gen_salt('bf', 12)), 'active', TRUE, TRUE, '{"theme":"dark"}'::jsonb, NOW(), NOW())
+        INSERT INTO users (id, name, username, email, password, subscription_status, is_admin, must_change_password, max_profiles, allow_kids_profile, settings, created_at, updated_at)
+        VALUES (gen_random_uuid(), 'Admin VideoTV', 'admin', 'admin@videotv.app', crypt('admin123456', gen_salt('bf', 12)), 'active', TRUE, TRUE, 1, FALSE, '{"theme":"dark"}'::jsonb, NOW(), NOW())
         RETURNING id INTO v_user_id;
 
         INSERT INTO profiles (id, user_id, name, avatar_url, is_kids, pin, preferences, created_at, updated_at)
         VALUES
-            (gen_random_uuid(), v_user_id, 'Principal', 'https://api.dicebear.com/7.x/bottts/svg?seed=Principal&backgroundColor=0f172a', FALSE, NULL, '{"audio_language":"es"}'::jsonb, NOW(), NOW()),
-            (gen_random_uuid(), v_user_id, 'Kids', 'https://api.dicebear.com/7.x/bottts/svg?seed=Kids&backgroundColor=14b8a6', TRUE, crypt('1234', gen_salt('bf', 12)), '{"audio_language":"es"}'::jsonb, NOW(), NOW());
+            (gen_random_uuid(), v_user_id, 'Principal', 'https://api.dicebear.com/7.x/bottts/svg?seed=Principal&backgroundColor=0f172a', FALSE, NULL, '{"audio_language":"es"}'::jsonb, NOW(), NOW());
     END IF;
 END $$;

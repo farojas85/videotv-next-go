@@ -12,6 +12,8 @@ export interface User {
   subscription_status: string;
   is_admin: boolean;
   must_change_password?: boolean;
+  max_profiles?: number;
+  allow_kids_profile?: boolean;
   catalog_permissions?: CatalogPermissions;
 }
 
@@ -150,12 +152,36 @@ export interface AdminUser {
   is_admin: boolean;
   subscription_status: 'active' | 'suspended' | string;
   catalog_permissions: CatalogPermissions;
+  max_profiles: number;
+  allow_kids_profile: boolean;
   profiles_count: number;
+  kids_profiles_count?: number;
+  active_profiles_count?: number;
   failed_login_attempts?: number;
   locked_until?: string | null;
   is_locked?: boolean;
   must_change_password?: boolean;
   created_at?: string | null;
+}
+
+export interface AdminUserProfile {
+  id: string;
+  name: string;
+  avatar_url?: string | null;
+  is_kids: boolean;
+  has_pin: boolean;
+  is_active: boolean;
+  restriction_reason?: '' | 'kids_disabled' | 'over_limit';
+  created_at?: string | null;
+}
+
+export interface AdminUserProfilesResponse {
+  status: string;
+  max_profiles: number;
+  allow_kids_profile: boolean;
+  active_count: number;
+  total_count: number;
+  data: AdminUserProfile[];
 }
 
 export interface AdminUsersSummary {
@@ -164,6 +190,8 @@ export interface AdminUsersSummary {
   suspended: number;
   admins: number;
   adult_enabled: number;
+  kids_enabled?: number;
+  multi_profile?: number;
   locked?: number;
 }
 

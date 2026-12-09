@@ -3,11 +3,18 @@
 import { useState, useEffect, useCallback, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { ApiError, apiFetch, buildLoginRedirectUrl } from '@/lib/api';
-import type { AdminUser, AdminUsersResponse, AdminUsersSummary, CatalogPermissions } from '@/lib/types';
+import type {
+  AdminUser,
+  AdminUserProfile,
+  AdminUserProfilesResponse,
+  AdminUsersResponse,
+  AdminUsersSummary,
+  CatalogPermissions,
+} from '@/lib/types';
 import { AdminShell } from '@/components/admin/AdminShell';
 import { Badge, Button, Card, Field, Input, Modal, Select, TableSkeleton, useToast } from '@/components/ui';
 
-type FilterTab = 'all' | 'active' | 'suspended' | 'admins' | 'adult';
+type FilterTab = 'all' | 'active' | 'suspended' | 'admins' | 'multi' | 'kids' | 'adult';
 
 interface UserFormState {
   name: string;
@@ -16,6 +23,8 @@ interface UserFormState {
   password: string;
   is_admin: boolean;
   subscription_status: 'active' | 'suspended';
+  max_profiles: number;
+  allow_kids_profile: boolean;
   catalog_permissions: CatalogPermissions;
 }
 
@@ -26,6 +35,8 @@ const emptyForm = (): UserFormState => ({
   password: '',
   is_admin: false,
   subscription_status: 'active',
+  max_profiles: 1,
+  allow_kids_profile: false,
   catalog_permissions: {
     movies: true,
     series: true,
@@ -44,6 +55,8 @@ export default function AdminUsersPage() {
     suspended: 0,
     admins: 0,
     adult_enabled: 0,
+    kids_enabled: 0,
+    multi_profile: 0,
   });
   const [currentUserId, setCurrentUserId] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -59,6 +72,11 @@ export default function AdminUsersPage() {
 
   const [deleteTarget, setDeleteTarget] = useState<AdminUser | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  const [profilesModalUser, setProfilesModalUser] = useState<AdminUser | null>(null);
+  const [userProfiles, setUserProfiles] = useState<AdminUserProfile[]>([]);
+  const [loadingUserProfiles, setLoadingUserProfiles] = useState(false);
+  const [deletingProfileId, setDeletingProfileId] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -109,6 +127,8 @@ export default function AdminUsersPage() {
       password: '',
       is_admin: u.is_admin,
       subscription_status: u.subscription_status === 'suspended' ? 'suspended' : 'active',
+      max_profiles: Math.min(5, Math.max(1, u.max_profiles ?? 1)),
+      allow_kids_profile: Boolean(u.allow_kids_profile),
       catalog_permissions: {
         movies: Boolean(u.catalog_permissions?.movies ?? true),
         series: Boolean(u.catalog_permissions?.series ?? true),
@@ -133,6 +153,8 @@ export default function AdminUsersPage() {
           email: form.email.trim(),
           is_admin: form.is_admin,
           subscription_status: form.subscription_status,
+          max_profiles: form.max_profiles,
+          allow_kids_profile: form.allow_kids_profile,
           catalog_permissions: form.catalog_permissions,
         };
         if (form.password.trim() !== '') {
@@ -153,6 +175,8 @@ export default function AdminUsersPage() {
             password: form.password,
             is_admin: form.is_admin,
             subscription_status: form.subscription_status,
+            max_profiles: form.max_profiles,
+            allow_kids_profile: form.allow_kids_profile,
             catalog_permissions: form.catalog_permissions,
           }),
         });
@@ -184,6 +208,8 @@ export default function AdminUsersPage() {
           email: u.email || '',
           is_admin: u.is_admin,
           subscription_status: u.subscription_status,
+          max_profiles: u.max_profiles ?? 1,
+          allow_kids_profile: Boolean(u.allow_kids_profile),
           catalog_permissions: nextPerms,
         }),
       });
@@ -194,6 +220,77 @@ export default function AdminUsersPage() {
       toast.error(err instanceof Error ? err.message : 'No se pudo actualizar el permiso.');
     } finally {
       setBusyUserId(null);
+    }
+  }
+
+  async function toggleKidsProfilePermission(u: AdminUser) {
+    setBusyUserId(u.id);
+    const nextAllowKids = !u.allow_kids_profile;
+    try {
+      await apiFetch(`/api/admin/users/${u.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          allow_kids_profile: nextAllowKids,
+        }),
+      });
+      toast.success(`Perfil Kids ${nextAllowKids ? 'habilitado' : 'deshabilitado'} para @${u.username}`);
+      await fetchUsers();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudo actualizar el permiso de perfil Kids.');
+    } finally {
+      setBusyUserId(null);
+    }
+  }
+
+  async function quickUpdateMaxProfiles(u: AdminUser, nextMax: number) {
+    if (nextMax < 1 || nextMax > 5 || nextMax === (u.max_profiles ?? 1)) return;
+    setBusyUserId(u.id);
+    try {
+      await apiFetch(`/api/admin/users/${u.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          max_profiles: nextMax,
+        }),
+      });
+      toast.success(`Límite de perfiles de @${u.username} actualizado a ${nextMax}`);
+      await fetchUsers();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudo actualizar el límite de perfiles.');
+    } finally {
+      setBusyUserId(null);
+    }
+  }
+
+  async function openUserProfilesModal(u: AdminUser) {
+    setProfilesModalUser(u);
+    setUserProfiles([]);
+    setLoadingUserProfiles(true);
+    try {
+      const res = await apiFetch<AdminUserProfilesResponse>(`/api/admin/users/${u.id}/profiles`);
+      setUserProfiles(res.data ?? []);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudieron cargar los perfiles del usuario.');
+    } finally {
+      setLoadingUserProfiles(false);
+    }
+  }
+
+  async function deleteUserProfile(profile: AdminUserProfile) {
+    if (!profilesModalUser) return;
+    setDeletingProfileId(profile.id);
+    try {
+      const res = await apiFetch<{ message?: string }>(
+        `/api/admin/users/${profilesModalUser.id}/profiles/${profile.id}`,
+        { method: 'DELETE' }
+      );
+      toast.success(res.message || `Perfil "${profile.name}" eliminado.`);
+      const refreshed = await apiFetch<AdminUserProfilesResponse>(`/api/admin/users/${profilesModalUser.id}/profiles`);
+      setUserProfiles(refreshed.data ?? []);
+      await fetchUsers();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudo eliminar el perfil.');
+    } finally {
+      setDeletingProfileId(null);
     }
   }
 
@@ -233,6 +330,8 @@ export default function AdminUsersPage() {
     if (activeFilter === 'active' && u.subscription_status !== 'active') return false;
     if (activeFilter === 'suspended' && u.subscription_status === 'active') return false;
     if (activeFilter === 'admins' && !u.is_admin) return false;
+    if (activeFilter === 'multi' && (u.max_profiles ?? 1) <= 1) return false;
+    if (activeFilter === 'kids' && !u.allow_kids_profile) return false;
     if (activeFilter === 'adult' && !u.catalog_permissions?.adult) return false;
     const q = searchQuery.trim().toLowerCase();
     if (
@@ -249,8 +348,8 @@ export default function AdminUsersPage() {
   return (
     <AdminShell
       breadcrumb="Gestión de Usuarios"
-      title="Cuentas y Privilegios de Catálogo"
-      subtitle="Acceso solo mediante nombre de usuario. El catálogo Adultos (+18) inicia desactivado por defecto para todas las cuentas."
+      title="Cuentas, Perfiles y Privilegios"
+      subtitle="Por defecto cada cuenta inicia con 1 perfil (configurable hasta 5), sin perfil Kids y sin catálogo Adultos (+18)."
       actions={
         <Button type="button" onClick={openCreateModal}>
           + Nuevo usuario
@@ -258,7 +357,7 @@ export default function AdminUsersPage() {
       }
     >
       {/* KPI Metrics */}
-      <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.9rem' }}>
+      <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: '0.9rem' }}>
         <Card style={{ display: 'grid', gap: '0.25rem' }}>
           <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Total usuarios</span>
           <strong className="font-display" style={{ fontSize: '1.9rem' }}>{summary.total}</strong>
@@ -268,8 +367,12 @@ export default function AdminUsersPage() {
           <strong className="font-display" style={{ fontSize: '1.9rem', color: 'var(--vtv-teal-bright)' }}>{summary.active}</strong>
         </Card>
         <Card style={{ display: 'grid', gap: '0.25rem' }}>
-          <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Administradores</span>
-          <strong className="font-display" style={{ fontSize: '1.9rem', color: 'var(--vtv-amber-bright)' }}>{summary.admins}</strong>
+          <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Multi-perfil (2-5)</span>
+          <strong className="font-display" style={{ fontSize: '1.9rem', color: 'var(--vtv-amber-bright)' }}>{summary.multi_profile ?? 0}</strong>
+        </Card>
+        <Card style={{ display: 'grid', gap: '0.25rem' }}>
+          <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Con perfil Kids</span>
+          <strong className="font-display" style={{ fontSize: '1.9rem', color: '#67e8f9' }}>{summary.kids_enabled ?? 0}</strong>
         </Card>
         <Card style={{ display: 'grid', gap: '0.25rem' }}>
           <span style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)' }}>Con acceso +18</span>
@@ -291,6 +394,8 @@ export default function AdminUsersPage() {
               ['active', 'Activos'],
               ['suspended', 'Suspendidos'],
               ['admins', 'Admins'],
+              ['multi', 'Multi-perfil'],
+              ['kids', 'Con Kids'],
               ['adult', 'Con +18'],
             ] as Array<[FilterTab, string]>).map(([val, label]) => (
               <Button
@@ -373,6 +478,15 @@ export default function AdminUsersPage() {
                           <button
                             type="button"
                             disabled={busy}
+                            className={`vtv-badge ${u.allow_kids_profile ? 'vtv-badge-kids' : 'vtv-badge-slate'}`}
+                            style={{ cursor: 'pointer', opacity: u.allow_kids_profile ? 1 : 0.55 }}
+                            onClick={() => toggleKidsProfilePermission(u)}
+                          >
+                            {u.allow_kids_profile ? '✓ ' : ''}Kids
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
                             className={`vtv-badge ${u.catalog_permissions?.adult ? 'vtv-badge-rose' : 'vtv-badge-slate'}`}
                             style={{ cursor: 'pointer', opacity: u.catalog_permissions?.adult ? 1 : 0.55 }}
                             onClick={() => togglePermission(u, 'adult')}
@@ -383,7 +497,51 @@ export default function AdminUsersPage() {
                       </td>
 
                       <td style={{ padding: '0.85rem 0.5rem', textAlign: 'center' }}>
-                        <Badge tone="slate">{u.profiles_count} / 5</Badge>
+                        {(() => {
+                          const maxP = u.max_profiles ?? 1;
+                          const activeP = u.active_profiles_count ?? Math.min(u.profiles_count, maxP);
+                          const hasRestricted = u.profiles_count > activeP;
+                          return (
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+                              <select
+                                aria-label={`Límite de perfiles para ${u.username}`}
+                                disabled={busy}
+                                value={maxP}
+                                onChange={(e) => quickUpdateMaxProfiles(u, Number(e.target.value))}
+                                style={{
+                                  background: 'rgba(15, 23, 42, 0.9)',
+                                  color: 'var(--vtv-text-primary)',
+                                  border: '1px solid var(--vtv-border)',
+                                  borderRadius: 8,
+                                  padding: '0.22rem 0.45rem',
+                                  fontSize: '0.82rem',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                {[1, 2, 3, 4, 5].map((n) => (
+                                  <option key={n} value={n}>
+                                    Máx. {n}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => openUserProfilesModal(u)}
+                                className={`vtv-badge ${hasRestricted ? 'vtv-badge-amber' : 'vtv-badge-slate'}`}
+                                style={{ cursor: 'pointer' }}
+                                title={
+                                  hasRestricted
+                                    ? `${activeP} activos de ${u.profiles_count} creados (clic para gestionar)`
+                                    : `${u.profiles_count} de ${maxP} perfiles usados (clic para ver)`
+                                }
+                              >
+                                {activeP}/{maxP}
+                                {hasRestricted ? ` (${u.profiles_count} tot.)` : ''}
+                              </button>
+                            </div>
+                          );
+                        })()}
                       </td>
 
                       <td style={{ padding: '0.85rem 0.5rem', textAlign: 'right' }}>
@@ -475,6 +633,58 @@ export default function AdminUsersPage() {
             </Field>
           </div>
 
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+            <Field
+              label="Límite de perfiles (1 a 5)"
+              htmlFor="u-max-profiles"
+              hint="Por defecto 1 perfil. El usuario no podrá usar ni crear más de este límite."
+            >
+              <Select
+                id="u-max-profiles"
+                value={String(form.max_profiles)}
+                onChange={(e) => setForm({ ...form, max_profiles: Number(e.target.value) })}
+              >
+                <option value="1">1 perfil (por defecto)</option>
+                <option value="2">2 perfiles</option>
+                <option value="3">3 perfiles</option>
+                <option value="4">4 perfiles</option>
+                <option value="5">5 perfiles (máximo)</option>
+              </Select>
+            </Field>
+            <div style={{ display: 'grid', alignContent: 'start', gap: '0.4rem', paddingTop: '0.15rem' }}>
+              <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--vtv-text-secondary)' }}>Perfil infantil (Kids)</span>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer', fontSize: '0.88rem', padding: '0.52rem 0.7rem', borderRadius: 10, background: 'rgba(7,11,20,0.65)', border: '1px solid var(--vtv-border)' }}>
+                <input
+                  type="checkbox"
+                  checked={form.allow_kids_profile}
+                  onChange={(e) => setForm({ ...form, allow_kids_profile: e.target.checked })}
+                />
+                <span style={{ color: '#67e8f9', fontWeight: 600 }}>Permitir Kids</span>
+              </label>
+              <span style={{ fontSize: '0.74rem', color: 'var(--vtv-text-muted)' }}>
+                Desactivado por defecto.
+              </span>
+            </div>
+          </div>
+
+          {editingUser &&
+            (editingUser.profiles_count > form.max_profiles ||
+              ((editingUser.kids_profiles_count ?? 0) > 0 && !form.allow_kids_profile)) && (
+              <div
+                style={{
+                  padding: '0.72rem 0.85rem',
+                  borderRadius: 10,
+                  background: 'rgba(245, 158, 11, 0.14)',
+                  border: '1px solid rgba(245, 158, 11, 0.42)',
+                  color: '#fcd34d',
+                  fontSize: '0.82rem',
+                }}
+              >
+                Aviso: esta cuenta tiene {editingUser.profiles_count} perfil(es) creados
+                {(editingUser.kids_profiles_count ?? 0) > 0 ? ` (${editingUser.kids_profiles_count} Kids)` : ''}. Los perfiles que excedan el límite o sean Kids deshabilitados quedarán bloqueados de inmediato y se cerrarán sus sesiones activas.
+              </div>
+            )}
+
           <div style={{ padding: '0.85rem', borderRadius: 10, background: 'rgba(7,11,20,0.65)', border: '1px solid var(--vtv-border)', display: 'grid', gap: '0.5rem' }}>
             <strong style={{ fontSize: '0.86rem' }}>Privilegios de catálogo</strong>
             <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer', fontSize: '0.9rem' }}>
@@ -517,6 +727,81 @@ export default function AdminUsersPage() {
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Manage User Profiles Modal */}
+      <Modal
+        open={Boolean(profilesModalUser)}
+        onClose={() => setProfilesModalUser(null)}
+        title={profilesModalUser ? `Perfiles de @${profilesModalUser.username}` : 'Perfiles'}
+        maxWidth={540}
+      >
+        <div style={{ padding: '1.2rem 1.4rem', display: 'grid', gap: '0.9rem' }}>
+          {profilesModalUser && (
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <Badge tone="slate">Límite: {profilesModalUser.max_profiles ?? 1} perfil(es)</Badge>
+              <Badge tone={profilesModalUser.allow_kids_profile ? 'kids' : 'slate'}>
+                Kids: {profilesModalUser.allow_kids_profile ? 'Habilitado' : 'Deshabilitado'}
+              </Badge>
+            </div>
+          )}
+
+          {loadingUserProfiles ? (
+            <div style={{ padding: '1rem', color: 'var(--vtv-text-muted)', fontSize: '0.9rem' }}>Cargando perfiles...</div>
+          ) : userProfiles.length === 0 ? (
+            <div style={{ padding: '1rem', color: 'var(--vtv-text-muted)', fontSize: '0.9rem' }}>Este usuario no tiene perfiles registrados.</div>
+          ) : (
+            <div style={{ display: 'grid', gap: '0.6rem' }}>
+              {userProfiles.map((p) => (
+                <div
+                  key={p.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.75rem',
+                    padding: '0.7rem 0.85rem',
+                    borderRadius: 10,
+                    background: 'rgba(15, 23, 42, 0.72)',
+                    border: `1px solid ${p.is_active ? 'var(--vtv-border)' : 'rgba(245, 158, 11, 0.45)'}`,
+                  }}
+                >
+                  <div style={{ display: 'grid', gap: '0.2rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: '0.92rem' }}>{p.name}</strong>
+                      {p.is_kids && <Badge tone="kids">KIDS</Badge>}
+                      {p.has_pin && <Badge tone="slate">PIN</Badge>}
+                      {p.is_active ? (
+                        <Badge tone="teal">ACTIVO</Badge>
+                      ) : p.restriction_reason === 'kids_disabled' ? (
+                        <Badge tone="rose">KIDS BLOQUEADO</Badge>
+                      ) : (
+                        <Badge tone="amber">EXCEDE LÍMITE</Badge>
+                      )}
+                    </div>
+                  </div>
+                  {userProfiles.length > 1 && (
+                    <Button
+                      type="button"
+                      variant="danger"
+                      size="sm"
+                      loading={deletingProfileId === p.id}
+                      onClick={() => deleteUserProfile(p)}
+                    >
+                      Eliminar
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <Button type="button" variant="secondary" onClick={() => setProfilesModalUser(null)}>
+              Cerrar
+            </Button>
+          </div>
+        </div>
       </Modal>
 
       {/* Delete User Confirmation Modal */}

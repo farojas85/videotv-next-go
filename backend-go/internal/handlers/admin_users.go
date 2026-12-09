@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -18,7 +19,80 @@ import (
 	"videotv-backend/internal/auth"
 )
 
+const (
+	DefaultMaxProfiles = 1
+	MinProfilesPerUser = 1
+	MaxProfilesPerUser = 5
+)
+
 var usernameRegex = regexp.MustCompile(`^[a-z0-9._-]{3,40}$`)
+
+func NormalizeMaxProfiles(n int) int {
+	if n < MinProfilesPerUser {
+		return DefaultMaxProfiles
+	}
+	if n > MaxProfilesPerUser {
+		return MaxProfilesPerUser
+	}
+	return n
+}
+
+func IsValidMaxProfiles(n int) bool {
+	return n >= MinProfilesPerUser && n <= MaxProfilesPerUser
+}
+
+type userProfileRow struct {
+	ID          string
+	Name        string
+	AvatarURL   *string
+	IsKids      bool
+	HasPin      bool
+	Preferences any
+	CreatedAt   *time.Time
+}
+
+// filterAllowedProfiles returns the subset of a user's profiles (ordered oldest-first)
+// that are currently usable under the account's max_profiles and allow_kids_profile policy.
+func filterAllowedProfiles(all []userProfileRow, maxProfiles int, allowKids bool) []userProfileRow {
+	limit := NormalizeMaxProfiles(maxProfiles)
+	allowed := make([]userProfileRow, 0, min(len(all), limit))
+	for _, p := range all {
+		if p.IsKids && !allowKids {
+			continue
+		}
+		if len(allowed) >= limit {
+			break
+		}
+		allowed = append(allowed, p)
+	}
+	return allowed
+}
+
+// evaluateProfileAccess checks whether profileID is usable under the user's current plan.
+// Returns (row, true, "", "") when allowed, or an error code and Spanish message otherwise.
+func evaluateProfileAccess(all []userProfileRow, profileID string, maxProfiles int, allowKids bool) (userProfileRow, bool, string, string) {
+	limit := NormalizeMaxProfiles(maxProfiles)
+	var target *userProfileRow
+	for i := range all {
+		if all[i].ID == profileID {
+			target = &all[i]
+			break
+		}
+	}
+	if target == nil {
+		return userProfileRow{}, false, "profile_not_found", "Perfil no encontrado."
+	}
+	if target.IsKids && !allowKids {
+		return *target, false, "kids_profile_disabled", "Tu cuenta no tiene habilitado el perfil infantil (Kids). Contacta al administrador."
+	}
+	allowed := filterAllowedProfiles(all, limit, allowKids)
+	for _, p := range allowed {
+		if p.ID == profileID {
+			return p, true, "", ""
+		}
+	}
+	return *target, false, "profile_limit_exceeded", fmt.Sprintf("Este perfil excede el límite de %d perfil(es) permitido(s) para tu cuenta. Contacta al administrador.", limit)
+}
 
 func NormalizeUsername(raw string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
@@ -95,6 +169,19 @@ func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP NULL`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_failed_login_at TIMESTAMP NULL`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS max_profiles INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS allow_kids_profile BOOLEAN NOT NULL DEFAULT FALSE`,
+		`UPDATE users SET max_profiles = GREATEST(1, LEAST(5, COALESCE(max_profiles, 1))) WHERE max_profiles IS NULL OR max_profiles < 1 OR max_profiles > 5`,
+		`DO $$
+		BEGIN
+			IF NOT EXISTS (
+				SELECT 1 FROM pg_constraint
+				WHERE conname = 'chk_users_max_profiles_range'
+				  AND conrelid = 'users'::regclass
+			) THEN
+				ALTER TABLE users ADD CONSTRAINT chk_users_max_profiles_range CHECK (max_profiles >= 1 AND max_profiles <= 5);
+			END IF;
+		END $$`,
 		`ALTER TABLE users ALTER COLUMN email DROP NOT NULL`,
 		`UPDATE users
 		 SET username = 'admin'
@@ -168,6 +255,8 @@ type userAccess struct {
 	SubscriptionStatus  string
 	SessionVersion      int
 	MustChangePassword  bool
+	MaxProfiles         int
+	AllowKidsProfile    bool
 	FailedLoginAttempts int
 	LockedUntil         *time.Time
 	Permissions         CatalogPermissions
@@ -183,16 +272,19 @@ func (a *API) loadUserAccess(ctx context.Context, userID string) (userAccess, er
 	err := a.db.QueryRow(ctx,
 		`SELECT id::text, name, username, email, is_admin, subscription_status,
 		        COALESCE(session_version, 1), COALESCE(must_change_password, FALSE),
+		        COALESCE(max_profiles, 1), COALESCE(allow_kids_profile, FALSE),
 		        COALESCE(failed_login_attempts, 0), locked_until, catalog_permissions
 		 FROM users WHERE id = $1`,
 		userID,
 	).Scan(
 		&u.ID, &u.Name, &u.Username, &u.Email, &u.IsAdmin, &u.SubscriptionStatus,
-		&u.SessionVersion, &u.MustChangePassword, &u.FailedLoginAttempts, &u.LockedUntil, &permsRaw,
+		&u.SessionVersion, &u.MustChangePassword, &u.MaxProfiles, &u.AllowKidsProfile,
+		&u.FailedLoginAttempts, &u.LockedUntil, &permsRaw,
 	)
 	if err != nil {
 		return userAccess{}, err
 	}
+	u.MaxProfiles = NormalizeMaxProfiles(u.MaxProfiles)
 	u.Permissions = ParseCatalogPermissions(permsRaw)
 	return u, nil
 }
@@ -236,12 +328,31 @@ type adminUserDTO struct {
 	IsAdmin             bool               `json:"is_admin"`
 	SubscriptionStatus  string             `json:"subscription_status"`
 	CatalogPermissions  CatalogPermissions `json:"catalog_permissions"`
+	MaxProfiles         int                `json:"max_profiles"`
+	AllowKidsProfile    bool               `json:"allow_kids_profile"`
 	ProfilesCount       int                `json:"profiles_count"`
+	KidsProfilesCount   int                `json:"kids_profiles_count"`
+	ActiveProfilesCount int                `json:"active_profiles_count"`
 	FailedLoginAttempts int                `json:"failed_login_attempts"`
 	LockedUntil         *string            `json:"locked_until,omitempty"`
 	IsLocked            bool               `json:"is_locked"`
 	MustChangePassword  bool               `json:"must_change_password"`
 	CreatedAt           *string            `json:"created_at,omitempty"`
+}
+
+func computeActiveProfilesCount(totalProfiles, kidsProfiles, maxProfiles int, allowKids bool) int {
+	usable := totalProfiles
+	if !allowKids {
+		usable = totalProfiles - kidsProfiles
+	}
+	if usable < 0 {
+		usable = 0
+	}
+	limit := NormalizeMaxProfiles(maxProfiles)
+	if usable > limit {
+		return limit
+	}
+	return usable
 }
 
 func (a *API) fetchAdminUserByID(ctx context.Context, id string) (*adminUserDTO, error) {
@@ -250,7 +361,9 @@ func (a *API) fetchAdminUserByID(ctx context.Context, id string) (*adminUserDTO,
 	var createdAt, lockedUntil *time.Time
 	err := a.db.QueryRow(ctx,
 		`SELECT u.id::text, u.name, u.username, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
+		        COALESCE(u.max_profiles, 1), COALESCE(u.allow_kids_profile, FALSE),
 		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id) AS profiles_count,
+		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id AND p.is_kids = TRUE) AS kids_profiles_count,
 		        COALESCE(u.failed_login_attempts, 0), u.locked_until, COALESCE(u.must_change_password, FALSE),
 		        u.created_at
 		 FROM users u
@@ -258,11 +371,15 @@ func (a *API) fetchAdminUserByID(ctx context.Context, id string) (*adminUserDTO,
 		id,
 	).Scan(
 		&dto.ID, &dto.Name, &dto.Username, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw,
-		&dto.ProfilesCount, &dto.FailedLoginAttempts, &lockedUntil, &dto.MustChangePassword, &createdAt,
+		&dto.MaxProfiles, &dto.AllowKidsProfile,
+		&dto.ProfilesCount, &dto.KidsProfilesCount,
+		&dto.FailedLoginAttempts, &lockedUntil, &dto.MustChangePassword, &createdAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	dto.MaxProfiles = NormalizeMaxProfiles(dto.MaxProfiles)
+	dto.ActiveProfilesCount = computeActiveProfilesCount(dto.ProfilesCount, dto.KidsProfilesCount, dto.MaxProfiles, dto.AllowKidsProfile)
 	dto.CatalogPermissions = ParseCatalogPermissions(permsRaw)
 	if lockedUntil != nil && time.Now().Before(*lockedUntil) {
 		s := lockedUntil.UTC().Format(time.RFC3339)
@@ -282,7 +399,9 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := a.db.Query(r.Context(),
 		`SELECT u.id::text, u.name, u.username, u.email, u.is_admin, u.subscription_status, u.catalog_permissions,
+		        COALESCE(u.max_profiles, 1), COALESCE(u.allow_kids_profile, FALSE),
 		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id) AS profiles_count,
+		        (SELECT COUNT(*) FROM profiles p WHERE p.user_id = u.id AND p.is_kids = TRUE) AS kids_profiles_count,
 		        COALESCE(u.failed_login_attempts, 0), u.locked_until, COALESCE(u.must_change_password, FALSE),
 		        u.created_at
 		 FROM users u
@@ -298,7 +417,7 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 	filtered := []adminUserDTO{}
 	searchLower := strings.ToLower(search)
 
-	var activeCount, suspendedCount, adminCount, adultEnabledCount, lockedCount int
+	var activeCount, suspendedCount, adminCount, adultEnabledCount, kidsEnabledCount, multiProfileCount, lockedCount int
 	now := time.Now()
 
 	for rows.Next() {
@@ -307,10 +426,14 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 		var createdAt, lockedUntil *time.Time
 		if err := rows.Scan(
 			&dto.ID, &dto.Name, &dto.Username, &dto.Email, &dto.IsAdmin, &dto.SubscriptionStatus, &permsRaw,
-			&dto.ProfilesCount, &dto.FailedLoginAttempts, &lockedUntil, &dto.MustChangePassword, &createdAt,
+			&dto.MaxProfiles, &dto.AllowKidsProfile,
+			&dto.ProfilesCount, &dto.KidsProfilesCount,
+			&dto.FailedLoginAttempts, &lockedUntil, &dto.MustChangePassword, &createdAt,
 		); err != nil {
 			continue
 		}
+		dto.MaxProfiles = NormalizeMaxProfiles(dto.MaxProfiles)
+		dto.ActiveProfilesCount = computeActiveProfilesCount(dto.ProfilesCount, dto.KidsProfilesCount, dto.MaxProfiles, dto.AllowKidsProfile)
 		dto.CatalogPermissions = ParseCatalogPermissions(permsRaw)
 		if lockedUntil != nil && now.Before(*lockedUntil) {
 			s := lockedUntil.UTC().Format(time.RFC3339)
@@ -335,6 +458,12 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 		if dto.CatalogPermissions.Adult {
 			adultEnabledCount++
 		}
+		if dto.AllowKidsProfile {
+			kidsEnabledCount++
+		}
+		if dto.MaxProfiles > 1 {
+			multiProfileCount++
+		}
 
 		emailMatch := dto.Email != nil && strings.Contains(strings.ToLower(*dto.Email), searchLower)
 		if searchLower == "" ||
@@ -353,6 +482,8 @@ func (a *API) AdminListUsers(w http.ResponseWriter, r *http.Request) {
 			"suspended":     suspendedCount,
 			"admins":        adminCount,
 			"adult_enabled": adultEnabledCount,
+			"kids_enabled":  kidsEnabledCount,
+			"multi_profile": multiProfileCount,
 			"locked":        lockedCount,
 		},
 		"data": filtered,
@@ -368,6 +499,8 @@ func (a *API) AdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		Password           string                   `json:"password"`
 		IsAdmin            bool                     `json:"is_admin"`
 		SubscriptionStatus string                   `json:"subscription_status"`
+		MaxProfiles        *int                     `json:"max_profiles"`
+		AllowKidsProfile   *bool                    `json:"allow_kids_profile"`
 		CatalogPermissions *CatalogPermissionsInput `json:"catalog_permissions"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -408,6 +541,19 @@ func (a *API) AdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	maxProfiles := DefaultMaxProfiles
+	if body.MaxProfiles != nil {
+		if !IsValidMaxProfiles(*body.MaxProfiles) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El límite de perfiles debe estar entre 1 y 5."})
+			return
+		}
+		maxProfiles = *body.MaxProfiles
+	}
+	allowKids := false
+	if body.AllowKidsProfile != nil {
+		allowKids = *body.AllowKidsProfile
+	}
+
 	perms := NormalizeCatalogPermissions(body.CatalogPermissions, DefaultCatalogPermissions())
 	permsJSON, _ := json.Marshal(perms)
 
@@ -426,10 +572,10 @@ func (a *API) AdminCreateUser(w http.ResponseWriter, r *http.Request) {
 
 	var newID string
 	err = tx.QueryRow(r.Context(),
-		`INSERT INTO users (id, name, username, email, password, subscription_status, is_admin, catalog_permissions, settings, created_at, updated_at)
-		 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7::jsonb, '{"theme":"dark","max_concurrent_streams":4}'::jsonb, NOW(), NOW())
+		`INSERT INTO users (id, name, username, email, password, subscription_status, is_admin, max_profiles, allow_kids_profile, catalog_permissions, settings, created_at, updated_at)
+		 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, '{"theme":"dark","max_concurrent_streams":4}'::jsonb, NOW(), NOW())
 		 RETURNING id::text`,
-		name, username, emailPtr, passHash, subStatus, body.IsAdmin, string(permsJSON),
+		name, username, emailPtr, passHash, subStatus, body.IsAdmin, maxProfiles, allowKids, string(permsJSON),
 	).Scan(&newID)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -495,6 +641,8 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Password           *string                  `json:"password"`
 		IsAdmin            *bool                    `json:"is_admin"`
 		SubscriptionStatus *string                  `json:"subscription_status"`
+		MaxProfiles        *int                     `json:"max_profiles"`
+		AllowKidsProfile   *bool                    `json:"allow_kids_profile"`
 		CatalogPermissions *CatalogPermissionsInput `json:"catalog_permissions"`
 		UnlockAccount      *bool                    `json:"unlock_account"`
 		MustChangePassword *bool                    `json:"must_change_password"`
@@ -569,10 +717,38 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	targetMaxProfiles := existing.MaxProfiles
+	if body.MaxProfiles != nil {
+		if !IsValidMaxProfiles(*body.MaxProfiles) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El límite de perfiles debe estar entre 1 y 5."})
+			return
+		}
+		targetMaxProfiles = *body.MaxProfiles
+	}
+
+	targetAllowKids := existing.AllowKidsProfile
+	if body.AllowKidsProfile != nil {
+		targetAllowKids = *body.AllowKidsProfile
+	}
+
 	perms := NormalizeCatalogPermissions(body.CatalogPermissions, existing.Permissions)
 	permsJSON, _ := json.Marshal(perms)
 
 	revokeSessions := targetStatus != "active" || targetIsAdmin != existing.IsAdmin || existing.SubscriptionStatus != targetStatus
+	if claims.UserID != existing.ID && !revokeSessions {
+		// If profile privileges are tightened in a way that invalidates an existing profile, revoke active sessions immediately.
+		if targetMaxProfiles < existing.MaxProfiles || (existing.AllowKidsProfile && !targetAllowKids) {
+			var curTotal, curKids int
+			_ = a.db.QueryRow(r.Context(),
+				`SELECT COUNT(*), COUNT(*) FILTER (WHERE is_kids = TRUE) FROM profiles WHERE user_id = $1`,
+				targetID,
+			).Scan(&curTotal, &curKids)
+			if (targetMaxProfiles < existing.MaxProfiles && curTotal > targetMaxProfiles) || (existing.AllowKidsProfile && !targetAllowKids && curKids > 0) {
+				revokeSessions = true
+			}
+		}
+	}
+
 	unlockNow := body.UnlockAccount != nil && *body.UnlockAccount
 	mustChange := existing.MustChangePassword
 	if body.MustChangePassword != nil {
@@ -596,11 +772,12 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		_, err = a.db.Exec(r.Context(),
 			`UPDATE users
 			 SET name = $1, username = $2, email = $3, password = $4, is_admin = $5, subscription_status = $6,
-			     catalog_permissions = $7::jsonb, session_version = COALESCE(session_version, 1) + 1,
+			     max_profiles = $7, allow_kids_profile = $8,
+			     catalog_permissions = $9::jsonb, session_version = COALESCE(session_version, 1) + 1,
 			     failed_login_attempts = 0, locked_until = NULL, last_failed_login_at = NULL,
-			     must_change_password = $8, updated_at = NOW()
-			 WHERE id = $9`,
-			name, username, emailPtr, passHash, targetIsAdmin, targetStatus, string(permsJSON), mustChange, targetID,
+			     must_change_password = $10, updated_at = NOW()
+			 WHERE id = $11`,
+			name, username, emailPtr, passHash, targetIsAdmin, targetStatus, targetMaxProfiles, targetAllowKids, string(permsJSON), mustChange, targetID,
 		)
 		if err != nil {
 			var pgErr *pgconn.PgError
@@ -620,20 +797,22 @@ func (a *API) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			_, err = a.db.Exec(r.Context(),
 				`UPDATE users
 				 SET name = $1, username = $2, email = $3, is_admin = $4, subscription_status = $5,
-				     catalog_permissions = $6::jsonb, session_version = COALESCE(session_version, 1) + $7,
+				     max_profiles = $6, allow_kids_profile = $7,
+				     catalog_permissions = $8::jsonb, session_version = COALESCE(session_version, 1) + $9,
 				     failed_login_attempts = 0, locked_until = NULL, last_failed_login_at = NULL,
-				     must_change_password = $8, updated_at = NOW()
-				 WHERE id = $9`,
-				name, username, emailPtr, targetIsAdmin, targetStatus, string(permsJSON), svBump, mustChange, targetID,
+				     must_change_password = $10, updated_at = NOW()
+				 WHERE id = $11`,
+				name, username, emailPtr, targetIsAdmin, targetStatus, targetMaxProfiles, targetAllowKids, string(permsJSON), svBump, mustChange, targetID,
 			)
 		} else {
 			_, err = a.db.Exec(r.Context(),
 				`UPDATE users
 				 SET name = $1, username = $2, email = $3, is_admin = $4, subscription_status = $5,
-				     catalog_permissions = $6::jsonb, session_version = COALESCE(session_version, 1) + $7,
-				     must_change_password = $8, updated_at = NOW()
-				 WHERE id = $9`,
-				name, username, emailPtr, targetIsAdmin, targetStatus, string(permsJSON), svBump, mustChange, targetID,
+				     max_profiles = $6, allow_kids_profile = $7,
+				     catalog_permissions = $8::jsonb, session_version = COALESCE(session_version, 1) + $9,
+				     must_change_password = $10, updated_at = NOW()
+				 WHERE id = $11`,
+				name, username, emailPtr, targetIsAdmin, targetStatus, targetMaxProfiles, targetAllowKids, string(permsJSON), svBump, mustChange, targetID,
 			)
 		}
 		if err != nil {
@@ -722,5 +901,150 @@ func (a *API) AdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":  "success",
 		"message": "Usuario @" + existing.Username + " eliminado correctamente.",
+	})
+}
+
+// AdminListUserProfiles handles GET /api/admin/users/{id}/profiles
+// Returns all profiles for a user (including those currently restricted by max_profiles or allow_kids_profile).
+func (a *API) AdminListUserProfiles(w http.ResponseWriter, r *http.Request) {
+	targetID := chi.URLParam(r, "id")
+	user, err := a.loadUserAccess(r.Context(), targetID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "error", "message": "ID de usuario inválido."})
+		return
+	}
+
+	all, err := a.fetchAllUserProfileRows(r.Context(), targetID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudieron cargar los perfiles del usuario."})
+		return
+	}
+
+	allowed := filterAllowedProfiles(all, user.MaxProfiles, user.AllowKidsProfile)
+	allowedSet := make(map[string]bool, len(allowed))
+	for _, p := range allowed {
+		allowedSet[p.ID] = true
+	}
+
+	items := make([]map[string]any, 0, len(all))
+	for _, p := range all {
+		isActive := allowedSet[p.ID]
+		reason := ""
+		if !isActive {
+			if p.IsKids && !user.AllowKidsProfile {
+				reason = "kids_disabled"
+			} else {
+				reason = "over_limit"
+			}
+		}
+		var createdStr *string
+		if p.CreatedAt != nil {
+			s := p.CreatedAt.UTC().Format(time.RFC3339)
+			createdStr = &s
+		}
+		items = append(items, map[string]any{
+			"id":                 p.ID,
+			"name":               p.Name,
+			"avatar_url":         p.AvatarURL,
+			"is_kids":            p.IsKids,
+			"has_pin":            p.HasPin,
+			"is_active":          isActive,
+			"restriction_reason": reason,
+			"created_at":         createdStr,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "success",
+		"max_profiles":       user.MaxProfiles,
+		"allow_kids_profile": user.AllowKidsProfile,
+		"active_count":       len(allowed),
+		"total_count":        len(all),
+		"data":               items,
+	})
+}
+
+// AdminDeleteUserProfile handles DELETE /api/admin/users/{id}/profiles/{profileId}
+// Allows an admin to delete excess or Kids profiles while ensuring the user keeps at least one profile.
+func (a *API) AdminDeleteUserProfile(w http.ResponseWriter, r *http.Request) {
+	targetUserID := chi.URLParam(r, "id")
+	profileID := chi.URLParam(r, "profileId")
+
+	tx, err := a.db.Begin(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Error de base de datos."})
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var maxProfiles int
+	var allowKids bool
+	if err := tx.QueryRow(r.Context(),
+		`SELECT COALESCE(max_profiles, 1), COALESCE(allow_kids_profile, FALSE) FROM users WHERE id = $1 FOR UPDATE`,
+		targetUserID,
+	).Scan(&maxProfiles, &allowKids); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+		return
+	}
+	maxProfiles = NormalizeMaxProfiles(maxProfiles)
+
+	pRows, err := tx.Query(r.Context(),
+		`SELECT id::text, name, is_kids FROM profiles WHERE user_id = $1 ORDER BY created_at ASC, id ASC`,
+		targetUserID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudieron consultar los perfiles."})
+		return
+	}
+	all := []userProfileRow{}
+	for pRows.Next() {
+		var pr userProfileRow
+		if scanErr := pRows.Scan(&pr.ID, &pr.Name, &pr.IsKids); scanErr == nil {
+			all = append(all, pr)
+		}
+	}
+	pRows.Close()
+
+	if len(all) <= 1 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "El usuario debe conservar al menos un perfil."})
+		return
+	}
+
+	remaining := make([]userProfileRow, 0, len(all)-1)
+	found := false
+	for _, p := range all {
+		if p.ID == profileID {
+			found = true
+			continue
+		}
+		remaining = append(remaining, p)
+	}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Perfil no encontrado para este usuario."})
+		return
+	}
+	if len(filterAllowedProfiles(remaining, maxProfiles, allowKids)) == 0 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "No puedes eliminar el único perfil activo disponible del usuario."})
+		return
+	}
+
+	if _, err := tx.Exec(r.Context(), `DELETE FROM profiles WHERE id = $1 AND user_id = $2`, profileID, targetUserID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo eliminar el perfil."})
+		return
+	}
+	_, _ = tx.Exec(r.Context(), `UPDATE users SET session_version = COALESCE(session_version, 1) + 1, updated_at = NOW() WHERE id = $1`, targetUserID)
+
+	if err := tx.Commit(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudo confirmar la eliminación."})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "success",
+		"message": "Perfil eliminado correctamente.",
 	})
 }

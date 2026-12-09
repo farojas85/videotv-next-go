@@ -164,3 +164,49 @@ func TestStreamTokenUsesIsolatedSecretNotRawJWT(t *testing.T) {
 		t.Fatalf("unexpected bound stream token payload: %+v", payload)
 	}
 }
+
+func TestKidsProfileBlockedByDefaultInCreateAndUpdate(t *testing.T) {
+	api := &API{}
+	stdClaims := &auth.Claims{
+		UserID:         "user-1",
+		Username:       "standard",
+		IsAdmin:        false,
+		SessionVersion: 1,
+	}
+	noKidsAccess := userAccess{
+		ID:               "user-1",
+		Username:         "standard",
+		MaxProfiles:      3,
+		AllowKidsProfile: false,
+	}
+
+	t.Run("CreateProfile rejects is_kids=true when allow_kids_profile=false", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(`{"name":"Niños","is_kids":true}`))
+		ctx := context.WithValue(req.Context(), claimsKey, stdClaims)
+		ctx = context.WithValue(ctx, userAccessKey, noKidsAccess)
+		req = req.WithContext(ctx)
+		rec := httptest.NewRecorder()
+		api.CreateProfile(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for disallowed kids profile creation, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "kids_profile_disabled") {
+			t.Fatalf("expected kids_profile_disabled code, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("UpdateProfile rejects is_kids=true when allow_kids_profile=false", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/api/profiles/prof-1", strings.NewReader(`{"is_kids":true}`))
+		ctx := context.WithValue(req.Context(), claimsKey, stdClaims)
+		ctx = context.WithValue(ctx, userAccessKey, noKidsAccess)
+		req = req.WithContext(ctx)
+		rec := httptest.NewRecorder()
+		api.UpdateProfile(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for disallowed kids profile update, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "kids_profile_disabled") {
+			t.Fatalf("expected kids_profile_disabled code, got %s", rec.Body.String())
+		}
+	})
+}

@@ -14,6 +14,8 @@ export default function ProfilesPage() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [loading, setLoading] = useState(true);
   const [canCreateMore, setCanCreateMore] = useState(false);
+  const [maxProfiles, setMaxProfiles] = useState(1);
+  const [allowKidsProfile, setAllowKidsProfile] = useState(false);
   const [pinTarget, setPinTarget] = useState<Profile | null>(null);
   const [pin, setPin] = useState('');
   const [verifyingPin, setVerifyingPin] = useState(false);
@@ -27,9 +29,16 @@ export default function ProfilesPage() {
   const loadProfiles = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{ data: Profile[]; can_create_more: boolean }>('/api/profiles');
+      const res = await apiFetch<{
+        data: Profile[];
+        can_create_more: boolean;
+        max_profiles?: number;
+        allow_kids_profile?: boolean;
+      }>('/api/profiles');
       setProfiles(res.data ?? []);
       setCanCreateMore(Boolean(res.can_create_more));
+      setMaxProfiles(typeof res.max_profiles === 'number' ? res.max_profiles : 1);
+      setAllowKidsProfile(Boolean(res.allow_kids_profile));
     } catch {
       router.replace(buildLoginRedirectUrl('/profiles'));
     } finally {
@@ -95,7 +104,11 @@ export default function ProfilesPage() {
     try {
       await apiFetch('/api/profiles', {
         method: 'POST',
-        body: JSON.stringify({ name: newName.trim(), is_kids: newIsKids, pin: newPin.trim() }),
+        body: JSON.stringify({
+          name: newName.trim(),
+          is_kids: allowKidsProfile ? newIsKids : false,
+          pin: newPin.trim(),
+        }),
       });
       toast.success(`Perfil "${newName.trim()}" creado`);
       setShowCreate(false);
@@ -122,6 +135,14 @@ export default function ProfilesPage() {
           <p style={{ margin: 0, color: 'var(--vtv-text-muted)', fontSize: '0.95rem' }}>
             Elige tu perfil para cargar tu lista, recomendaciones y progreso guardado.
           </p>
+          {!loading && (
+            <div style={{ marginTop: '0.65rem', display: 'inline-flex', gap: '0.45rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+              <Badge tone="slate">
+                Perfiles: {profiles.length} / {maxProfiles}
+              </Badge>
+              {allowKidsProfile && <Badge tone="kids">Modo Kids habilitado</Badge>}
+            </div>
+          )}
         </div>
 
         {loading ? (
@@ -184,6 +205,7 @@ export default function ProfilesPage() {
                 className="vtv-profile-tile"
                 onClick={() => {
                   setError('');
+                  setNewIsKids(false);
                   setShowCreate(true);
                 }}
               >
@@ -248,7 +270,7 @@ export default function ProfilesPage() {
               required
             />
           </Field>
-          <Field label="PIN de 4 dígitos (opcional)" htmlFor="new-profile-pin" hint="Recomendado en perfiles Kids para bloquear la salida.">
+          <Field label="PIN de 4 dígitos (opcional)" htmlFor="new-profile-pin" hint={allowKidsProfile ? 'Recomendado en perfiles Kids para bloquear la salida.' : 'Opcional para proteger el acceso a este perfil.'}>
             <Input
               id="new-profile-pin"
               type="password"
@@ -259,10 +281,16 @@ export default function ProfilesPage() {
               onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
             />
           </Field>
-          <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', fontSize: '0.9rem', cursor: 'pointer' }}>
-            <input type="checkbox" checked={newIsKids} onChange={(e) => setNewIsKids(e.target.checked)} />
-            <span>Activar Modo Kids (catálogo infantil y tema colorido)</span>
-          </label>
+          {allowKidsProfile ? (
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', fontSize: '0.9rem', cursor: 'pointer' }}>
+              <input type="checkbox" checked={newIsKids} onChange={(e) => setNewIsKids(e.target.checked)} />
+              <span>Activar Modo Kids (catálogo infantil y tema colorido)</span>
+            </label>
+          ) : (
+            <div style={{ fontSize: '0.8rem', color: 'var(--vtv-text-muted)', padding: '0.55rem 0.7rem', borderRadius: 8, background: 'rgba(15, 23, 42, 0.65)', border: '1px solid var(--vtv-border)' }}>
+              El perfil infantil (Kids) no está habilitado para esta cuenta.
+            </div>
+          )}
           {error && (
             <div role="alert" style={{ color: '#fda4af', fontSize: '0.86rem' }}>
               {error}

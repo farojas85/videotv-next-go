@@ -130,6 +130,8 @@ func main() {
 				r.Put("/{id}", api.AdminUpdateUser)
 				r.Post("/{id}/unlock", api.AdminUnlockUser)
 				r.Delete("/{id}", api.AdminDeleteUser)
+				r.Get("/{id}/profiles", api.AdminListUserProfiles)
+				r.Delete("/{id}/profiles/{profileId}", api.AdminDeleteUserProfile)
 			})
 		})
 	})

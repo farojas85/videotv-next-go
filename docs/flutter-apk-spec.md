@@ -16,8 +16,8 @@ Documento maestro de integración para construir o migrar una aplicación **Flut
   - Cuando un archivo usa un contenedor o códec no soportado por el dispositivo (`.avi`, `.wmv`, `.flv`, `mpeg4`, `dts`, etc.), el backend expone un **stream MP4 fragmentado al vuelo** (`/api/stream/{itemId}/transcode?st=<HMAC>`) con FFmpeg en 3 niveles: `direct` → `remux` → `transcode`.
 - **Modelo de Negocio y Seguridad:**
   - **Login exclusivamente por `username`** (en minúsculas, sin espacios ni `@`, NO email).
-  - **Multi-perfil por cuenta:** hasta **5 perfiles** por usuario; cada perfil tiene historial (`watch_history`), `my_list`, preferencia `is_kids` y `pin` opcional de 4 dígitos.
-  - **Modo Kids:** filtra automáticamente contenido a clasificaciones infantiles (`G`, `TV-Y`, `TV-Y7`, `TV-G`, `PG`), bloquea catálogo `+18`, activa tema visual infantil y exige verificar el PIN del perfil Kids para salir de él.
+  - **Multi-perfil configurable por cuenta:** cada cuenta inicia **por defecto con 1 perfil (`max_profiles = 1`)** y el administrador puede ajustarlo hasta **5 perfiles (`1..5`)**; el servidor bloquea estrictamente la creación y el uso de perfiles por encima de ese límite. Cada perfil tiene historial (`watch_history`), `my_list`, preferencia `is_kids` y `pin` opcional de 4 dígitos.
+  - **Modo Kids (desactivado por defecto):** cada cuenta inicia con `allow_kids_profile = false` (sin perfil infantil). Solo si el administrador habilita `allow_kids_profile = true` el usuario puede crear/usar perfiles `is_kids`. Cuando está activo, filtra contenido a clasificaciones infantiles (`G`, `TV-Y`, `TV-Y7`, `TV-G`, `PG`), bloquea catálogo `+18`, activa tema visual infantil y exige verificar el PIN del perfil Kids para salir de él.
   - **Permisos de Catálogo por Usuario (`catalog_permissions`):** `{ movies: bool, series: bool, adult: bool }`. El acceso `adult` (+18) viene **desactivado (`false`) por defecto** para todas las cuentas hasta que un administrador lo habilite.
   - **Series agrupadas:** en `/api/home` y `/api/search`, todos los episodios de una misma serie se colapsan en **una sola tarjeta** con `episodes_count` y `seasons_count`. Al reproducir o abrir detalle, el backend devuelve todos los episodios ordenados por `season` y `episode`.
 
@@ -104,6 +104,8 @@ Autentica con `username` y `password`. Enviar `"client": "android"` o `"client":
       "email": "admin@videotv.app",
       "subscription_status": "active",
       "is_admin": true,
+      "max_profiles": 1,
+      "allow_kids_profile": false,
       "catalog_permissions": {
         "movies": true,
         "series": true,
@@ -140,19 +142,22 @@ Renueva silenciosamente el JWT antes de que caduque (recomendado al iniciar la a
 ### 3.3 Perfiles y Control Parental (Auth)
 
 #### `GET /api/profiles`
-Lista los perfiles del usuario autenticado.
+Lista los perfiles **activos y permitidos** del usuario autenticado (filtrados por `max_profiles` y `allow_kids_profile`).
 - **Respuesta `200 OK`:**
   ```json
   {
     "status": "success",
-    "can_create_more": true,
+    "max_profiles": 1,
+    "allow_kids_profile": false,
+    "profiles_count": 1,
+    "can_create_more": false,
     "data": [
       {
         "id": "uuid",
-        "name": "Kids",
+        "name": "Principal",
         "avatar_url": "https://...",
-        "is_kids": true,
-        "has_pin": true,
+        "is_kids": false,
+        "has_pin": false,
         "preferences": { "audio_language": "es" }
       }
     ]
@@ -160,12 +165,15 @@ Lista los perfiles del usuario autenticado.
   ```
 
 #### `POST /api/profiles`
-Crea un perfil (máximo 5 por cuenta).
+Crea un perfil respetando el límite `max_profiles` (`1..5`, por defecto `1`) y el permiso `allow_kids_profile` (por defecto `false`).
 - **Request JSON:**
   ```json
   { "name": "Sala", "is_kids": false, "pin": "1234" }
   ```
   (`pin` es opcional; si se envía, debe tener exactamente 4 dígitos `^\d{4}$`).
+- **Errores específicos:**
+  - `403 Forbidden` (`code: "kids_profile_disabled"`): si envía `is_kids: true` cuando `allow_kids_profile == false`.
+  - `422 Unprocessable Entity` (`code: "profile_limit_reached"`): si ya alcanzó `max_profiles` (o el tope global de 5).
 - **Respuesta `201 Created`:**
   ```json
   {
@@ -189,6 +197,7 @@ Actualiza nombre, `is_kids`, `avatar_url`, `preferences` o `pin` del perfil.
   ```
   - Enviar `"pin": ""` elimina el PIN (requiere `current_pin` si ya tenía PIN).
   - Desactivar `is_kids` en un perfil con PIN requiere `current_pin`.
+  - Activar `is_kids: true` cuando `allow_kids_profile == false` responde `403 Forbidden` (`code: "kids_profile_disabled"`).
 
 #### `DELETE /api/profiles/{id}`
 Elimina un perfil (no permite borrar el último perfil restante).

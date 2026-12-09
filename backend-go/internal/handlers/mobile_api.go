@@ -79,7 +79,7 @@ func (a *API) RefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	profiles, _ := a.fetchUserProfiles(r.Context(), access.ID)
+	profiles, _, _ := a.fetchAllowedUserProfiles(r.Context(), access.ID, access.MaxProfiles, access.AllowKidsProfile)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":     "success",
 		"token":      tok,
@@ -91,6 +91,8 @@ func (a *API) RefreshToken(w http.ResponseWriter, r *http.Request) {
 			"email":               access.Email,
 			"subscription_status": access.SubscriptionStatus,
 			"is_admin":            access.IsAdmin,
+			"max_profiles":        access.MaxProfiles,
+			"allow_kids_profile":  access.AllowKidsProfile,
 			"catalog_permissions": access.Permissions,
 		},
 		"profiles": profiles,
@@ -117,6 +119,40 @@ func (a *API) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "JSON inválido."})
 		return
+	}
+
+	access, hasAccess := getUserAccess(r.Context())
+	if !hasAccess && a.db != nil {
+		var aerr error
+		access, aerr = a.loadUserAccess(r.Context(), claims.UserID)
+		if aerr != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+			return
+		}
+		hasAccess = true
+	}
+	if hasAccess && body.IsKids != nil && *body.IsKids && !access.AllowKidsProfile {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"status":  "error",
+			"code":    "kids_profile_disabled",
+			"message": "Tu cuenta no tiene habilitado el perfil infantil (Kids). Contacta al administrador.",
+		})
+		return
+	}
+	if a.db != nil {
+		allProfiles, perr := a.fetchAllUserProfileRows(r.Context(), claims.UserID)
+		if perr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Failed to verify profile."})
+			return
+		}
+		if _, allowed, denyCode, denyMsg := evaluateProfileAccess(allProfiles, profileID, access.MaxProfiles, access.AllowKidsProfile); !allowed {
+			if denyCode == "profile_not_found" {
+				writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Profile not found."})
+				return
+			}
+			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": denyCode, "message": denyMsg})
+			return
+		}
 	}
 
 	var curName string

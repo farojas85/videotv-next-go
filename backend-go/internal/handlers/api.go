@@ -217,19 +217,21 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 
 	var id, name, dbUsername, passHash, subStatus string
 	var email *string
-	var isAdmin, mustChangePassword bool
-	var sessionVersion, failedAttempts int
+	var isAdmin, mustChangePassword, allowKidsProfile bool
+	var sessionVersion, failedAttempts, maxProfiles int
 	var lockedUntil *time.Time
 	var permsRaw []byte
 	err := a.db.QueryRow(r.Context(),
 		`SELECT id::text, name, username, email, password, subscription_status, is_admin,
 		        COALESCE(session_version, 1), COALESCE(failed_login_attempts, 0), locked_until,
-		        COALESCE(must_change_password, FALSE), catalog_permissions
+		        COALESCE(must_change_password, FALSE), COALESCE(max_profiles, 1),
+		        COALESCE(allow_kids_profile, FALSE), catalog_permissions
 		 FROM users WHERE username = $1`,
 		username,
 	).Scan(
 		&id, &name, &dbUsername, &email, &passHash, &subStatus, &isAdmin,
-		&sessionVersion, &failedAttempts, &lockedUntil, &mustChangePassword, &permsRaw,
+		&sessionVersion, &failedAttempts, &lockedUntil, &mustChangePassword,
+		&maxProfiles, &allowKidsProfile, &permsRaw,
 	)
 
 	if err != nil {
@@ -320,8 +322,9 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	maxProfiles = NormalizeMaxProfiles(maxProfiles)
 	perms := ParseCatalogPermissions(permsRaw)
-	profiles, _ := a.fetchUserProfiles(r.Context(), id)
+	profiles, _, _ := a.fetchAllowedUserProfiles(r.Context(), id, maxProfiles, allowKidsProfile)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":               "success",
 		"token":                tok,
@@ -335,6 +338,8 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 			"subscription_status":  subStatus,
 			"is_admin":             isAdmin,
 			"must_change_password": mustChangePassword,
+			"max_profiles":         maxProfiles,
+			"allow_kids_profile":   allowKidsProfile,
 			"catalog_permissions":  perms,
 		},
 		"profiles": profiles,
@@ -356,7 +361,7 @@ func (a *API) Me(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta se encuentra suspendida. Contacta al administrador."})
 		return
 	}
-	profiles, _ := a.fetchUserProfiles(r.Context(), claims.UserID)
+	profiles, _, _ := a.fetchAllowedUserProfiles(r.Context(), claims.UserID, access.MaxProfiles, access.AllowKidsProfile)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":               "success",
 		"must_change_password": access.MustChangePassword,
@@ -370,55 +375,86 @@ func (a *API) Me(w http.ResponseWriter, r *http.Request) {
 			"subscription_status":  access.SubscriptionStatus,
 			"is_admin":             access.IsAdmin,
 			"must_change_password": access.MustChangePassword,
+			"max_profiles":         access.MaxProfiles,
+			"allow_kids_profile":   access.AllowKidsProfile,
 			"catalog_permissions":  access.Permissions,
 		},
 		"profiles": profiles,
 	})
 }
 
-func (a *API) fetchUserProfiles(ctx context.Context, userID string) ([]map[string]any, error) {
+func (a *API) fetchAllUserProfileRows(ctx context.Context, userID string) ([]userProfileRow, error) {
 	rows, err := a.db.Query(ctx,
-		`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin, preferences
-		 FROM profiles WHERE user_id = $1 ORDER BY created_at ASC`, userID)
+		`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin, preferences, created_at
+		 FROM profiles WHERE user_id = $1 ORDER BY created_at ASC, id ASC`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	out := []map[string]any{}
+	out := []userProfileRow{}
 	for rows.Next() {
-		var pid, pname string
-		var avatar *string
-		var isKids, hasPin bool
+		var p userProfileRow
 		var prefsRaw []byte
-		if err := rows.Scan(&pid, &pname, &avatar, &isKids, &hasPin, &prefsRaw); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.AvatarURL, &p.IsKids, &p.HasPin, &prefsRaw, &p.CreatedAt); err != nil {
 			continue
 		}
 		var prefs any
 		_ = json.Unmarshal(prefsRaw, &prefs)
-		out = append(out, map[string]any{
-			"id":          pid,
-			"name":        pname,
-			"avatar_url":  avatar,
-			"is_kids":     isKids,
-			"has_pin":     hasPin,
-			"preferences": prefs,
-		})
+		p.Preferences = prefs
+		out = append(out, p)
 	}
 	return out, nil
 }
 
+func profileRowsToMaps(rows []userProfileRow) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, p := range rows {
+		out = append(out, map[string]any{
+			"id":          p.ID,
+			"name":        p.Name,
+			"avatar_url":  p.AvatarURL,
+			"is_kids":     p.IsKids,
+			"has_pin":     p.HasPin,
+			"preferences": p.Preferences,
+		})
+	}
+	return out
+}
+
+func (a *API) fetchAllowedUserProfiles(ctx context.Context, userID string, maxProfiles int, allowKids bool) ([]map[string]any, int, error) {
+	all, err := a.fetchAllUserProfileRows(ctx, userID)
+	if err != nil {
+		return nil, 0, err
+	}
+	allowed := filterAllowedProfiles(all, maxProfiles, allowKids)
+	return profileRowsToMaps(allowed), len(all), nil
+}
+
 func (a *API) ListProfiles(w http.ResponseWriter, r *http.Request) {
 	claims := r.Context().Value(claimsKey).(*auth.Claims)
-	profiles, err := a.fetchUserProfiles(r.Context(), claims.UserID)
+	access, ok := getUserAccess(r.Context())
+	if !ok {
+		var err error
+		access, err = a.loadUserAccess(r.Context(), claims.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+			return
+		}
+	}
+	profiles, totalCount, err := a.fetchAllowedUserProfiles(r.Context(), claims.UserID, access.MaxProfiles, access.AllowKidsProfile)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Failed to load profiles."})
 		return
 	}
+	canCreateMore := len(profiles) < access.MaxProfiles && totalCount < MaxProfilesPerUser
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":          "success",
-		"can_create_more": len(profiles) < 5,
-		"data":            profiles,
+		"status":             "success",
+		"max_profiles":       access.MaxProfiles,
+		"allow_kids_profile": access.AllowKidsProfile,
+		"profiles_count":     len(profiles),
+		"can_create_more":    canCreateMore,
+		"data":               profiles,
 	})
 }
 
@@ -442,6 +478,17 @@ func (a *API) CreateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if access, ok := getUserAccess(r.Context()); ok {
+		if body.IsKids && !access.AllowKidsProfile {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"status":  "error",
+				"code":    "kids_profile_disabled",
+				"message": "Tu cuenta no tiene habilitado el perfil infantil (Kids). Contacta al administrador.",
+			})
+			return
+		}
+	}
+
 	var pinHash *string
 	if body.Pin != "" {
 		h, err := auth.HashBcrypt(body.Pin)
@@ -459,17 +506,46 @@ func (a *API) CreateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	// Lock user row to prevent TOCTOU race on 5-profile limit
-	var lockedID string
-	if err := tx.QueryRow(r.Context(), `SELECT id::text FROM users WHERE id = $1 FOR UPDATE`, claims.UserID).Scan(&lockedID); err != nil {
+	// Lock user row to prevent TOCTOU race on per-user profile limit and Kids policy
+	var maxProfiles int
+	var allowKids bool
+	if err := tx.QueryRow(r.Context(),
+		`SELECT COALESCE(max_profiles, 1), COALESCE(allow_kids_profile, FALSE) FROM users WHERE id = $1 FOR UPDATE`,
+		claims.UserID,
+	).Scan(&maxProfiles, &allowKids); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "User not found."})
 		return
 	}
+	maxProfiles = NormalizeMaxProfiles(maxProfiles)
 
-	var count int
-	_ = tx.QueryRow(r.Context(), `SELECT COUNT(*) FROM profiles WHERE user_id = $1`, claims.UserID).Scan(&count)
-	if count >= 5 {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Max 5 profiles allowed."})
+	if body.IsKids && !allowKids {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"status":  "error",
+			"code":    "kids_profile_disabled",
+			"message": "Tu cuenta no tiene habilitado el perfil infantil (Kids). Contacta al administrador.",
+		})
+		return
+	}
+
+	var totalCount, usableCount int
+	_ = tx.QueryRow(r.Context(),
+		`SELECT COUNT(*), COUNT(*) FILTER (WHERE $2 OR is_kids = FALSE) FROM profiles WHERE user_id = $1`,
+		claims.UserID, allowKids,
+	).Scan(&totalCount, &usableCount)
+	if usableCount >= maxProfiles {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"status":  "error",
+			"code":    "profile_limit_reached",
+			"message": fmt.Sprintf("Has alcanzado el límite de %d perfil(es) permitido(s) para tu cuenta.", maxProfiles),
+		})
+		return
+	}
+	if totalCount >= MaxProfilesPerUser {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"status":  "error",
+			"code":    "profile_limit_reached",
+			"message": "Has alcanzado el límite máximo de 5 perfiles permitidos en el sistema.",
+		})
 		return
 	}
 
@@ -517,12 +593,47 @@ func (a *API) DeleteProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	var lockedID string
-	_ = tx.QueryRow(r.Context(), `SELECT id::text FROM users WHERE id = $1 FOR UPDATE`, claims.UserID).Scan(&lockedID)
+	var maxProfiles int
+	var allowKids bool
+	if err := tx.QueryRow(r.Context(),
+		`SELECT COALESCE(max_profiles, 1), COALESCE(allow_kids_profile, FALSE) FROM users WHERE id = $1 FOR UPDATE`,
+		claims.UserID,
+	).Scan(&maxProfiles, &allowKids); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "User not found."})
+		return
+	}
+	maxProfiles = NormalizeMaxProfiles(maxProfiles)
 
-	var count int
-	_ = tx.QueryRow(r.Context(), `SELECT COUNT(*) FROM profiles WHERE user_id = $1`, claims.UserID).Scan(&count)
-	if count <= 1 {
+	pRows, err := tx.Query(r.Context(),
+		`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin
+		 FROM profiles WHERE user_id = $1 ORDER BY created_at ASC, id ASC`,
+		claims.UserID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "DB error."})
+		return
+	}
+	allProfiles := []userProfileRow{}
+	for pRows.Next() {
+		var pr userProfileRow
+		if scanErr := pRows.Scan(&pr.ID, &pr.Name, &pr.AvatarURL, &pr.IsKids, &pr.HasPin); scanErr == nil {
+			allProfiles = append(allProfiles, pr)
+		}
+	}
+	pRows.Close()
+
+	_, allowed, denyCode, denyMsg := evaluateProfileAccess(allProfiles, profileID, maxProfiles, allowKids)
+	if !allowed {
+		if denyCode == "profile_not_found" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Profile not found."})
+			return
+		}
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": denyCode, "message": denyMsg})
+		return
+	}
+
+	activeProfiles := filterAllowedProfiles(allProfiles, maxProfiles, allowKids)
+	if len(activeProfiles) <= 1 {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "error", "message": "Cannot delete the last profile."})
 		return
 	}
@@ -562,6 +673,34 @@ func (a *API) VerifyPin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isExitAction := strings.EqualFold(strings.TrimSpace(body.Action), "exit") || (claims.ProfileID == profileID && claims.IsKids)
+
+	access, ok := getUserAccess(r.Context())
+	if !ok {
+		var err error
+		access, err = a.loadUserAccess(r.Context(), claims.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "error", "message": "Usuario no encontrado."})
+			return
+		}
+	}
+
+	if !isExitAction {
+		allProfiles, err := a.fetchAllUserProfileRows(r.Context(), claims.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudieron cargar los perfiles."})
+			return
+		}
+		if _, allowed, denyCode, denyMsg := evaluateProfileAccess(allProfiles, profileID, access.MaxProfiles, access.AllowKidsProfile); !allowed {
+			if denyCode == "profile_not_found" {
+				writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Profile not found."})
+				return
+			}
+			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": denyCode, "message": denyMsg})
+			return
+		}
+	}
+
 	var pinHash *string
 	var isKids bool
 	err := a.db.QueryRow(r.Context(), `SELECT pin, is_kids FROM profiles WHERE id = $1 AND user_id = $2`, profileID, claims.UserID).Scan(&pinHash, &isKids)
@@ -579,14 +718,10 @@ func (a *API) VerifyPin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Issue an updated server-signed JWT reflecting either entering the profile or exiting Kids lock.
-	access, ok := getUserAccess(r.Context())
-	sv := claims.SessionVersion
-	if ok {
-		sv = access.SessionVersion
-	}
+	sv := access.SessionVersion
 	nextProfileID := profileID
 	nextIsKids := isKids
-	if strings.EqualFold(strings.TrimSpace(body.Action), "exit") || (claims.ProfileID == profileID && claims.IsKids) {
+	if isExitAction {
 		// Exiting a Kids profile with its PIN unlocks profile selection
 		nextProfileID = ""
 		nextIsKids = false
@@ -624,18 +759,39 @@ type resolvedProfile struct {
 var errProfileSelectionRequired = errors.New("profile selection required")
 
 func (a *API) resolveProfileDetails(ctx context.Context, userID string, r *http.Request) (resolvedProfile, error) {
-	var p resolvedProfile
 	claims, _ := ctx.Value(claimsKey).(*auth.Claims)
-
-	// 1. Server-bound profile in JWT takes strict precedence (prevents client-side Kids bypass).
-	if claims != nil && strings.TrimSpace(claims.ProfileID) != "" {
-		err := a.db.QueryRow(ctx,
-			`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin
-			 FROM profiles WHERE id = $1 AND user_id = $2`,
-			claims.ProfileID, userID,
-		).Scan(&p.ID, &p.Name, &p.AvatarURL, &p.IsKids, &p.HasPin)
+	access, ok := getUserAccess(ctx)
+	if !ok {
+		var err error
+		access, err = a.loadUserAccess(ctx, userID)
 		if err != nil {
 			return resolvedProfile{}, err
+		}
+	}
+
+	allProfiles, err := a.fetchAllUserProfileRows(ctx, userID)
+	if err != nil {
+		return resolvedProfile{}, err
+	}
+	allowed := filterAllowedProfiles(allProfiles, access.MaxProfiles, access.AllowKidsProfile)
+	allowedByID := make(map[string]userProfileRow, len(allowed))
+	for _, ap := range allowed {
+		allowedByID[ap.ID] = ap
+	}
+
+	// 1. Server-bound profile in JWT takes strict precedence (prevents client-side Kids bypass)
+	//    and MUST still be permitted under current max_profiles / allow_kids_profile policy.
+	if claims != nil && strings.TrimSpace(claims.ProfileID) != "" {
+		ap, found := allowedByID[claims.ProfileID]
+		if !found {
+			return resolvedProfile{}, errProfileSelectionRequired
+		}
+		p := resolvedProfile{
+			ID:        ap.ID,
+			Name:      ap.Name,
+			AvatarURL: ap.AvatarURL,
+			IsKids:    ap.IsKids,
+			HasPin:    ap.HasPin,
 		}
 		// Never downgrade Kids restriction if token claims Kids.
 		if claims.IsKids {
@@ -645,47 +801,38 @@ func (a *API) resolveProfileDetails(ctx context.Context, userID string, r *http.
 	}
 
 	// 2. For newly logged-in tokens not yet bound to a profile, honor explicit profile selector
-	//    only if it exists, belongs to the user, and does NOT require a PIN.
+	//    only if it is currently allowed under user policy and does NOT require a PIN.
 	reqProfile := strings.TrimSpace(r.Header.Get("X-Profile-Id"))
 	if reqProfile == "" {
 		reqProfile = strings.TrimSpace(r.URL.Query().Get("profile_id"))
 	}
 	if reqProfile != "" {
-		err := a.db.QueryRow(ctx,
-			`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin
-			 FROM profiles WHERE id = $1 AND user_id = $2`,
-			reqProfile, userID,
-		).Scan(&p.ID, &p.Name, &p.AvatarURL, &p.IsKids, &p.HasPin)
-		if err != nil {
+		ap, found := allowedByID[reqProfile]
+		if !found {
 			return resolvedProfile{}, errProfileSelectionRequired
 		}
-		if p.HasPin && !p.IsKids {
+		if ap.HasPin && !ap.IsKids {
 			return resolvedProfile{}, errProfileSelectionRequired
 		}
-		return p, nil
+		return resolvedProfile{
+			ID:        ap.ID,
+			Name:      ap.Name,
+			AvatarURL: ap.AvatarURL,
+			IsKids:    ap.IsKids,
+			HasPin:    ap.HasPin,
+		}, nil
 	}
 
-	// 3. No profile bound and no profile header: fail closed if the account has multiple profiles
-	//    or if the sole profile is PIN-protected.
-	rows, err := a.db.Query(ctx,
-		`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin
-		 FROM profiles WHERE user_id = $1 ORDER BY created_at ASC LIMIT 2`,
-		userID,
-	)
-	if err != nil {
-		return resolvedProfile{}, err
-	}
-	defer rows.Close()
-
-	var found []resolvedProfile
-	for rows.Next() {
-		var cand resolvedProfile
-		if scanErr := rows.Scan(&cand.ID, &cand.Name, &cand.AvatarURL, &cand.IsKids, &cand.HasPin); scanErr == nil {
-			found = append(found, cand)
-		}
-	}
-	if len(found) == 1 && !found[0].HasPin {
-		return found[0], nil
+	// 3. No profile bound and no profile header: auto-select only if there is exactly 1 allowed
+	//    profile without a PIN; otherwise fail closed and require explicit selection.
+	if len(allowed) == 1 && !allowed[0].HasPin {
+		return resolvedProfile{
+			ID:        allowed[0].ID,
+			Name:      allowed[0].Name,
+			AvatarURL: allowed[0].AvatarURL,
+			IsKids:    allowed[0].IsKids,
+			HasPin:    allowed[0].HasPin,
+		}, nil
 	}
 	return resolvedProfile{}, errProfileSelectionRequired
 }
@@ -760,10 +907,12 @@ func (a *API) Home(w http.ResponseWriter, r *http.Request) {
 		"status":   "success",
 		"is_admin": access.IsAdmin,
 		"user": map[string]any{
-			"id":       access.ID,
-			"name":     access.Name,
-			"username": access.Username,
-			"is_admin": access.IsAdmin,
+			"id":                 access.ID,
+			"name":               access.Name,
+			"username":           access.Username,
+			"is_admin":           access.IsAdmin,
+			"max_profiles":       access.MaxProfiles,
+			"allow_kids_profile": access.AllowKidsProfile,
 		},
 		"profile": map[string]any{
 			"id":         profileID,
@@ -1293,14 +1442,26 @@ func (a *API) UpdateProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var owned bool
 	if claims.ProfileID != "" && body.ProfileID != claims.ProfileID {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Profile mismatch for active session."})
 		return
 	}
-	_ = a.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM profiles WHERE id = $1 AND user_id = $2)`, body.ProfileID, claims.UserID).Scan(&owned)
-	if !owned {
-		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Profile does not belong to user."})
+	access, ok := getUserAccess(r.Context())
+	if !ok {
+		var aerr error
+		access, aerr = a.loadUserAccess(r.Context(), claims.UserID)
+		if aerr != nil || !access.IsActive() {
+			writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Tu cuenta no está activa."})
+			return
+		}
+	}
+	allProfiles, perr := a.fetchAllUserProfileRows(r.Context(), claims.UserID)
+	if perr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Failed to verify profile."})
+		return
+	}
+	if _, allowed, denyCode, denyMsg := evaluateProfileAccess(allProfiles, body.ProfileID, access.MaxProfiles, access.AllowKidsProfile); !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": denyCode, "message": denyMsg})
 		return
 	}
 
@@ -1365,12 +1526,17 @@ func (a *API) ToggleMyList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var isKids bool
-	err = a.db.QueryRow(r.Context(), `SELECT is_kids FROM profiles WHERE id = $1 AND user_id = $2`, body.ProfileID, claims.UserID).Scan(&isKids)
-	if err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "message": "Forbidden profile."})
+	allProfiles, perr := a.fetchAllUserProfileRows(r.Context(), claims.UserID)
+	if perr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "Failed to verify profile."})
 		return
 	}
+	profRow, allowed, denyCode, denyMsg := evaluateProfileAccess(allProfiles, body.ProfileID, access.MaxProfiles, access.AllowKidsProfile)
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": denyCode, "message": denyMsg})
+		return
+	}
+	isKids := profRow.IsKids
 	if claims.IsKids {
 		isKids = true
 	}

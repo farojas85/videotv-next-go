@@ -140,13 +140,33 @@ func (a *API) SelectProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	var target resolvedProfile
+	allProfiles, err := a.fetchAllUserProfileRows(r.Context(), claims.UserID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error", "message": "No se pudieron cargar los perfiles."})
+		return
+	}
+	targetRow, allowed, denyCode, denyMsg := evaluateProfileAccess(allProfiles, targetID, access.MaxProfiles, access.AllowKidsProfile)
+	if !allowed {
+		if denyCode == "profile_not_found" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Perfil no encontrado."})
+			return
+		}
+		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": denyCode, "message": denyMsg})
+		return
+	}
+
+	target := resolvedProfile{
+		ID:        targetRow.ID,
+		Name:      targetRow.Name,
+		AvatarURL: targetRow.AvatarURL,
+		IsKids:    targetRow.IsKids,
+		HasPin:    targetRow.HasPin,
+	}
 	var targetPinHash *string
-	err := a.db.QueryRow(r.Context(),
-		`SELECT id::text, name, avatar_url, is_kids, (pin IS NOT NULL AND pin <> '') AS has_pin, pin
-		 FROM profiles WHERE id = $1 AND user_id = $2`,
+	err = a.db.QueryRow(r.Context(),
+		`SELECT pin FROM profiles WHERE id = $1 AND user_id = $2`,
 		targetID, claims.UserID,
-	).Scan(&target.ID, &target.Name, &target.AvatarURL, &target.IsKids, &target.HasPin, &targetPinHash)
+	).Scan(&targetPinHash)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "error", "message": "Perfil no encontrado."})
 		return
