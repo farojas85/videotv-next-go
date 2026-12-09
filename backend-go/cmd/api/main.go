@@ -68,6 +68,7 @@ func main() {
 	})
 
 	r.Route("/api", func(r chi.Router) {
+		r.Get("/info", api.ServerInfo)
 		r.Post("/auth/login", api.Login)
 		r.Get("/stream/{itemId}/transcode", api.TranscodeStream)
 
@@ -75,18 +76,23 @@ func main() {
 			r.Use(api.RequireAuth)
 
 			r.Get("/auth/user", api.Me)
+			r.Post("/auth/refresh", api.RefreshToken)
 			r.Get("/profiles", api.ListProfiles)
 			r.Post("/profiles", api.CreateProfile)
+			r.Put("/profiles/{id}", api.UpdateProfile)
 			r.Delete("/profiles/{id}", api.DeleteProfile)
 			r.Post("/profiles/{id}/verify-pin", api.VerifyPin)
 			r.Post("/my-list/toggle", api.ToggleMyList)
 
 			r.Get("/home", api.Home)
 			r.Get("/stream/home", api.Home)
+			r.Get("/search", api.SearchCatalog)
+			r.Get("/catalog", api.SearchCatalog)
 			r.Get("/media/{itemId}", api.MediaDetail)
 			r.Get("/stream/{itemId}/episodes", api.SeriesEpisodes)
 			r.Get("/stream/{itemId}", api.ShowStream)
 			r.Post("/progress", api.UpdateProgress)
+			r.Delete("/progress/{itemId}", api.DeleteProgress)
 
 			r.Route("/admin/media", func(r chi.Router) {
 				r.Use(api.RequireAdmin)

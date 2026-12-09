@@ -378,6 +378,7 @@ func (a *API) fetchSeriesEpisodesForItem(ctx context.Context, target MediaItem) 
 		_ = json.Unmarshal(gRaw, &it.Genres)
 		_ = json.Unmarshal(mRaw, &it.Metadata)
 		if seriesGroupKey(it) == targetGroup {
+			a.resolveItemImages(ctx, &it)
 			matched = append(matched, it)
 		}
 	}
