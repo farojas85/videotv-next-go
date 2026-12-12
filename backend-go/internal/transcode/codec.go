@@ -261,6 +261,7 @@ type StreamTokenPayload struct {
 	Mode                string `json:"m"`
 	VideoCopy           bool   `json:"vc"`
 	AudioCopy           bool   `json:"ac"`
+	AudioTrackOrder     int    `json:"ao,omitempty"`
 	AllowForceTranscode bool   `json:"ft,omitempty"`
 	Exp                 int64  `json:"e"`
 }

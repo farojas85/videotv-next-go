@@ -110,6 +110,15 @@ func (s *Streamer) acquireSlot(userID string) (release func(), err error) {
 }
 
 func (s *Streamer) BuildFFmpegArgs(sourceURL string, startSeconds float64, mode string, videoCopy, audioCopy bool) []string {
+	return s.BuildFFmpegArgsWithAudio(sourceURL, startSeconds, mode, videoCopy, audioCopy, 0)
+}
+
+// BuildFFmpegArgsWithAudio builds FFmpeg flags selecting the specific 0-based audio track order
+// (e.g. audioTrackOrder=0 -> -map 0:a:0?, audioTrackOrder=1 -> -map 0:a:1?).
+func (s *Streamer) BuildFFmpegArgsWithAudio(sourceURL string, startSeconds float64, mode string, videoCopy, audioCopy bool, audioTrackOrder int) []string {
+	if audioTrackOrder < 0 {
+		audioTrackOrder = 0
+	}
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
@@ -125,7 +134,7 @@ func (s *Streamer) BuildFFmpegArgs(sourceURL string, startSeconds float64, mode 
 	args = append(args,
 		"-i", sourceURL,
 		"-map", "0:v:0",
-		"-map", "0:a:0?",
+		"-map", fmt.Sprintf("0:a:%d?", audioTrackOrder),
 	)
 
 	if mode == "remux" && videoCopy {
@@ -169,10 +178,15 @@ func (s *Streamer) Stream(ctx context.Context, w http.ResponseWriter, sourceURL 
 	return s.StreamForUser(ctx, w, "", sourceURL, startSeconds, mode, videoCopy, audioCopy)
 }
 
-// StreamForUser runs FFmpeg against the presigned R2 URL and pipes a live fragmented MP4 stream
-// directly to the HTTP response with global + per-user concurrency limits, bounded job duration,
-// and per-chunk write deadlines to prevent slow-reader slot starvation.
+// StreamForUser runs FFmpeg against the presigned R2 URL using the default first audio track.
 func (s *Streamer) StreamForUser(ctx context.Context, w http.ResponseWriter, userID, sourceURL string, startSeconds float64, mode string, videoCopy, audioCopy bool) error {
+	return s.StreamForUserWithAudio(ctx, w, userID, sourceURL, startSeconds, mode, videoCopy, audioCopy, 0)
+}
+
+// StreamForUserWithAudio runs FFmpeg against the presigned R2 URL and pipes a live fragmented MP4 stream
+// directly to the HTTP response for the requested 0-based audio track, with global + per-user concurrency limits,
+// bounded job duration, and per-chunk write deadlines to prevent slow-reader slot starvation.
+func (s *Streamer) StreamForUserWithAudio(ctx context.Context, w http.ResponseWriter, userID, sourceURL string, startSeconds float64, mode string, videoCopy, audioCopy bool, audioTrackOrder int) error {
 	release, err := s.acquireSlot(userID)
 	if err != nil {
 		return err
@@ -186,7 +200,7 @@ func (s *Streamer) StreamForUser(ctx context.Context, w http.ResponseWriter, use
 	jobCtx, cancel := context.WithTimeout(ctx, maxDur)
 	defer cancel()
 
-	args := s.BuildFFmpegArgs(sourceURL, startSeconds, mode, videoCopy, audioCopy)
+	args := s.BuildFFmpegArgsWithAudio(sourceURL, startSeconds, mode, videoCopy, audioCopy, audioTrackOrder)
 	cmd := exec.CommandContext(jobCtx, s.FFmpegPath, args...)
 
 	stdout, err := cmd.StdoutPipe()

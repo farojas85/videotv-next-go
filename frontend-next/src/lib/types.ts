@@ -17,12 +17,18 @@ export interface User {
   catalog_permissions?: CatalogPermissions;
 }
 
+export interface ProfilePreferences {
+  audio_language?: string;
+  [key: string]: unknown;
+}
+
 export interface Profile {
   id: string;
   name: string;
   avatar_url?: string | null;
   is_kids: boolean;
   has_pin: boolean;
+  preferences?: ProfilePreferences;
 }
 
 export interface MediaItem {
@@ -119,6 +125,33 @@ export interface StreamMediaInfo {
   duration_seconds?: number;
 }
 
+export interface AudioTrack {
+  index: number;
+  track_order: number;
+  display_title: string;
+  title?: string;
+  language: string;
+  language_code: string | null;
+  codec: string;
+  channels?: number;
+  is_default: boolean;
+  is_selected: boolean;
+}
+
+export interface SubtitleTrack {
+  index: number;
+  codec: string;
+  language?: string;
+  title?: string;
+  is_default?: boolean;
+}
+
+export interface ExternalSubtitle {
+  language: string;
+  format: string;
+  url: string;
+}
+
 export interface StreamResponse {
   status: string;
   data: {
@@ -135,6 +168,13 @@ export interface StreamResponse {
       direct_stream_url: string;
       compatible_stream_url?: string;
       fallback_hls_url?: string | null;
+      selected_audio_stream_index?: number | null;
+      selected_audio_track_order?: number | null;
+      preferred_audio_language?: string;
+      has_multiple_audio_tracks?: boolean;
+      audio_tracks?: AudioTrack[];
+      subtitle_tracks?: SubtitleTrack[];
+      external_subtitles?: ExternalSubtitle[];
       media_info?: StreamMediaInfo;
     };
     progress: {

@@ -38,3 +38,32 @@ func TestStreamerPerUserAndGlobalConcurrencyLimits(t *testing.T) {
 	relA2()
 	relB()
 }
+
+func TestBuildFFmpegArgsWithAudioSelectsRequestedTrackOrder(t *testing.T) {
+	s := NewStreamer("ffmpeg", 2, 2)
+
+	argsTrack1 := s.BuildFFmpegArgsWithAudio("https://r2.example/movie.mkv", 120, "remux", true, true, 1)
+	foundMap := false
+	for i := 0; i < len(argsTrack1)-1; i++ {
+		if argsTrack1[i] == "-map" && argsTrack1[i+1] == "0:a:1?" {
+			foundMap = true
+			break
+		}
+	}
+	if !foundMap {
+		t.Fatalf("expected -map 0:a:1? in ffmpeg args, got %v", argsTrack1)
+	}
+
+	// Negative audio track order clamps safely to 0:a:0?
+	argsNeg := s.BuildFFmpegArgsWithAudio("https://r2.example/movie.mkv", 0, "transcode", false, false, -3)
+	foundDefault := false
+	for i := 0; i < len(argsNeg)-1; i++ {
+		if argsNeg[i] == "-map" && argsNeg[i+1] == "0:a:0?" {
+			foundDefault = true
+			break
+		}
+	}
+	if !foundDefault {
+		t.Fatalf("expected -map 0:a:0? fallback for negative order, got %v", argsNeg)
+	}
+}

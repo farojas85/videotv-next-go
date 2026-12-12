@@ -566,10 +566,11 @@ func (a *API) CreateProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"status": "success",
 		"data": map[string]any{
-			"id":      newID,
-			"name":    strings.TrimSpace(body.Name),
-			"is_kids": body.IsKids,
-			"has_pin": pinHash != nil,
+			"id":          newID,
+			"name":        strings.TrimSpace(body.Name),
+			"is_kids":     body.IsKids,
+			"has_pin":     pinHash != nil,
+			"preferences": map[string]any{"audio_language": "es"},
 		},
 	})
 }
@@ -749,11 +750,12 @@ func (a *API) VerifyPin(w http.ResponseWriter, r *http.Request) {
 }
 
 type resolvedProfile struct {
-	ID        string
-	Name      string
-	AvatarURL *string
-	IsKids    bool
-	HasPin    bool
+	ID          string
+	Name        string
+	AvatarURL   *string
+	IsKids      bool
+	HasPin      bool
+	Preferences map[string]any
 }
 
 var errProfileSelectionRequired = errors.New("profile selection required")
@@ -787,11 +789,12 @@ func (a *API) resolveProfileDetails(ctx context.Context, userID string, r *http.
 			return resolvedProfile{}, errProfileSelectionRequired
 		}
 		p := resolvedProfile{
-			ID:        ap.ID,
-			Name:      ap.Name,
-			AvatarURL: ap.AvatarURL,
-			IsKids:    ap.IsKids,
-			HasPin:    ap.HasPin,
+			ID:          ap.ID,
+			Name:        ap.Name,
+			AvatarURL:   ap.AvatarURL,
+			IsKids:      ap.IsKids,
+			HasPin:      ap.HasPin,
+			Preferences: preferencesToMap(ap.Preferences),
 		}
 		// Never downgrade Kids restriction if token claims Kids.
 		if claims.IsKids {
@@ -815,11 +818,12 @@ func (a *API) resolveProfileDetails(ctx context.Context, userID string, r *http.
 			return resolvedProfile{}, errProfileSelectionRequired
 		}
 		return resolvedProfile{
-			ID:        ap.ID,
-			Name:      ap.Name,
-			AvatarURL: ap.AvatarURL,
-			IsKids:    ap.IsKids,
-			HasPin:    ap.HasPin,
+			ID:          ap.ID,
+			Name:        ap.Name,
+			AvatarURL:   ap.AvatarURL,
+			IsKids:      ap.IsKids,
+			HasPin:      ap.HasPin,
+			Preferences: preferencesToMap(ap.Preferences),
 		}, nil
 	}
 
@@ -827,11 +831,12 @@ func (a *API) resolveProfileDetails(ctx context.Context, userID string, r *http.
 	//    profile without a PIN; otherwise fail closed and require explicit selection.
 	if len(allowed) == 1 && !allowed[0].HasPin {
 		return resolvedProfile{
-			ID:        allowed[0].ID,
-			Name:      allowed[0].Name,
-			AvatarURL: allowed[0].AvatarURL,
-			IsKids:    allowed[0].IsKids,
-			HasPin:    allowed[0].HasPin,
+			ID:          allowed[0].ID,
+			Name:        allowed[0].Name,
+			AvatarURL:   allowed[0].AvatarURL,
+			IsKids:      allowed[0].IsKids,
+			HasPin:      allowed[0].HasPin,
+			Preferences: preferencesToMap(allowed[0].Preferences),
 		}, nil
 	}
 	return resolvedProfile{}, errProfileSelectionRequired
@@ -915,11 +920,12 @@ func (a *API) Home(w http.ResponseWriter, r *http.Request) {
 			"allow_kids_profile": access.AllowKidsProfile,
 		},
 		"profile": map[string]any{
-			"id":         profileID,
-			"name":       profileName,
-			"avatar_url": prof.AvatarURL,
-			"is_kids":    isKids,
-			"has_pin":    prof.HasPin,
+			"id":          profileID,
+			"name":        profileName,
+			"avatar_url":  prof.AvatarURL,
+			"is_kids":     isKids,
+			"has_pin":     prof.HasPin,
+			"preferences": prof.Preferences,
 		},
 		"catalog_permissions": effectivePerms,
 		"my_list_ids":         myListIDs,
@@ -1278,11 +1284,12 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	profileID, _, isKids, err := a.resolveProfile(r.Context(), claims.UserID, r)
-	if err != nil || profileID == "" {
+	prof, err := a.resolveProfileDetails(r.Context(), claims.UserID, r)
+	if err != nil || prof.ID == "" {
 		writeJSON(w, http.StatusForbidden, map[string]string{"status": "error", "code": "profile_required", "message": "Selecciona un perfil válido antes de reproducir."})
 		return
 	}
+	profileID, isKids := prof.ID, prof.IsKids
 
 	var it MediaItem
 	var gRaw, mRaw []byte
@@ -1359,15 +1366,28 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientProfile := parseClientProfileFromRequest(r)
-	mediaProfile := extractMediaProfileFromMetadata(activeMeta, r2Key)
+	preferredAudioLang := extractPreferredAudioLanguage(r, prof.Preferences)
+	requestedAudioIdx := parseOptionalIntQuery(r, "audio_stream_index")
+	requestedAudioOrder := parseOptionalIntQuery(r, "audio_track_order")
+	audioSel := resolveAudioSelection(activeMeta, requestedAudioIdx, requestedAudioOrder, preferredAudioLang)
+
+	selectedAudioCodec := ""
+	selectedTrackOrder := 0
+	if audioSel.Selected != nil {
+		selectedAudioCodec = audioSel.Selected.Codec
+		selectedTrackOrder = audioSel.Selected.TrackOrder
+	}
+
+	mediaProfile := extractMediaProfileWithAudio(activeMeta, r2Key, selectedAudioCodec)
 	if mediaProfile.DurationSeconds == 0 && activeEpisode != nil && activeEpisode.DurationSeconds > 0 {
 		mediaProfile.DurationSeconds = activeEpisode.DurationSeconds
 	}
 	decision := transcode.DecidePlayback(mediaProfile, clientProfile)
+	decision = applyWebMultiAudioDecision(decision, mediaProfile, clientProfile, audioSel)
 
 	// Issue short-lived, user-bound, revocable stream tokens using isolated STREAM_TOKEN_SECRET.
-	// Allow force=transcode when direct play is unsupported, for admins, or for non-universal containers/codecs
-	// (e.g. MKV/HEVC on Android TV boxes that may need auto-fallback), while blocking abuse on standard H.264 MP4s.
+	// Allow force=transcode when direct play is unsupported, for admins, for multi-audio files
+	// (so native players unable to switch embedded tracks can fall back cleanly), or for non-universal containers/codecs.
 	isUniversalMP4 := strings.EqualFold(mediaProfile.Container, "mp4") &&
 		(mediaProfile.VideoCodec == "" || strings.EqualFold(mediaProfile.VideoCodec, "h264") || strings.EqualFold(mediaProfile.VideoCodec, "avc") || strings.EqualFold(mediaProfile.VideoCodec, "avc1"))
 	tokenCtx := streamTokenContext{
@@ -1377,24 +1397,27 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		ProfileID:           profileID,
 		IsKids:              isKids,
 		R2Key:               r2Key,
-		AllowForceTranscode: !decision.CanDirectPlay || access.IsAdmin || !isUniversalMP4,
+		AudioTrackOrder:     selectedTrackOrder,
+		AllowForceTranscode: !decision.CanDirectPlay || access.IsAdmin || !isUniversalMP4 || audioSel.HasMultiple,
 	}
 	directStreamURL := a.buildDirectStreamURL(r, tokenCtx)
-	compatibleStreamURL := a.buildCompatibleStreamURL(tokenCtx, decision)
+	compatibleStreamURL := a.buildCompatibleStreamURL(tokenCtx, decision, mediaProfile)
 
 	streamPayload := map[string]any{
-		"recommended_mode":      decision.Mode,
-		"can_direct_play":       decision.CanDirectPlay,
-		"allow_force_transcode": tokenCtx.AllowForceTranscode,
-		"reason":                decision.Reason,
-		"direct_stream_url":     directStreamURL,
-		"compatible_stream_url": compatibleStreamURL,
-		"fallback_hls_url":      fallbackHLSVal,
-		"media_info":            mediaProfile,
-		"client_profile":        clientProfile,
-	}
-	if audioTracks, ok := activeMeta["AudioTracks"]; ok {
-		streamPayload["audio_tracks"] = audioTracks
+		"recommended_mode":            decision.Mode,
+		"can_direct_play":             decision.CanDirectPlay,
+		"allow_force_transcode":       tokenCtx.AllowForceTranscode,
+		"reason":                      decision.Reason,
+		"direct_stream_url":           directStreamURL,
+		"compatible_stream_url":       compatibleStreamURL,
+		"fallback_hls_url":            fallbackHLSVal,
+		"selected_audio_stream_index": audioSel.SelectedStreamIndex,
+		"selected_audio_track_order":  audioSel.SelectedTrackOrder,
+		"preferred_audio_language":    audioSel.PreferredLanguage,
+		"has_multiple_audio_tracks":   audioSel.HasMultiple,
+		"audio_tracks":                audioSel.Tracks,
+		"media_info":                  mediaProfile,
+		"client_profile":              clientProfile,
 	}
 	if subTracks, ok := activeMeta["SubtitleTracks"]; ok {
 		streamPayload["subtitle_tracks"] = subTracks

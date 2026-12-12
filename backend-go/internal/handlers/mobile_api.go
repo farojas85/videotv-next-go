@@ -28,8 +28,9 @@ func (a *API) ServerInfo(w http.ResponseWriter, r *http.Request) {
 			"adult_catalog":        true,
 			"server_search":        true,
 			"token_refresh":        true,
-			"on_the_fly_transcode": true,
-			"external_subtitles":   true,
+			"on_the_fly_transcode":  true,
+			"external_subtitles":    true,
+			"multi_audio_selection": true,
 		},
 	})
 }

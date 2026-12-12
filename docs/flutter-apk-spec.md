@@ -71,7 +71,8 @@ Handshake público para validar que la URL ingresada por el usuario corresponde 
       "server_search": true,
       "token_refresh": true,
       "on_the_fly_transcode": true,
-      "external_subtitles": true
+      "external_subtitles": true,
+      "multi_audio_selection": true
     }
   }
   ```
@@ -355,9 +356,12 @@ Negocia el mejor modo de reproducción según el dispositivo y entrega URLs firm
     - `supports_av1=true|false`
     - `supports_vp9=true|false`
   - `episode_id`: (en Series) ID del episodio específico a reproducir.
+  - `audio_stream_index`: (opcional) índice real de `ffprobe` MediaStream de la pista de audio a forzar (ej. `1`, `2`).
+  - `audio_track_order`: (opcional) posición 0-based entre pistas de audio (`0`, `1`, ...) como alternativa a `audio_stream_index`.
+  - `preferred_audio_language`: (opcional) código ISO de idioma preferido (ej. `es`, `en`); si se omite, el servidor usa `profile.preferences.audio_language` o `'es'` por defecto.
 - **Ejemplo de llamada desde Flutter:**
   ```http
-  GET /api/stream/{itemId}?client=androidtv&supports_hevc=true&supports_mkv=true&supports_ac3=true&episode_id={epId}
+  GET /api/stream/{itemId}?client=androidtv&supports_hevc=true&supports_mkv=true&supports_ac3=true&episode_id={epId}&preferred_audio_language=es
   Authorization: Bearer <JWT>
   X-Profile-Id: <PROFILE_UUID>
   ```
@@ -374,16 +378,20 @@ Negocia el mejor modo de reproducción según el dispositivo y entrega URLs firm
       "stream": {
         "recommended_mode": "direct | remux | transcode | hls",
         "can_direct_play": true,
+        "allow_force_transcode": true,
         "reason": "Reproducción directa desde Cloudflare R2 (0% CPU en servidor).",
-        "direct_stream_url": "https://<account>.r2.cloudflarestorage.com/...",
+        "direct_stream_url": "https://tu-api/api/stream/<playable_item_id>/direct?st=<HMAC_TOKEN>",
         "compatible_stream_url": "/api/stream/<playable_item_id>/transcode?st=<HMAC_TOKEN>",
         "fallback_hls_url": "https://...m3u8 (o null)",
-        "r2_key": "movies/Titulo (2025)/Titulo (2025).mp4",
-        "preview_url": "https://... (opcional, firmada 4h)",
+        "selected_audio_stream_index": 2,
+        "selected_audio_track_order": 1,
+        "preferred_audio_language": "es",
+        "has_multiple_audio_tracks": true,
+        "preview_url": "https://... (opcional, firmada)",
         "media_info": {
           "container": "mkv",
           "video_codec": "h264",
-          "audio_codec": "ac3",
+          "audio_codec": "aac",
           "resolution": "1080p",
           "duration_seconds": 5460
         },
@@ -397,14 +405,36 @@ Negocia el mejor modo de reproducción según el dispositivo y entrega URLs firm
           "supports_vp9": true
         },
         "audio_tracks": [
-          { "index": 1, "codec": "aac", "language": "spa", "title": "Latino", "channels": 2 }
+          {
+            "index": 1,
+            "track_order": 0,
+            "display_title": "Inglés · AC3 5.1",
+            "title": "English",
+            "language": "eng",
+            "language_code": "en",
+            "codec": "ac3",
+            "channels": 6,
+            "is_default": true,
+            "is_selected": false
+          },
+          {
+            "index": 2,
+            "track_order": 1,
+            "display_title": "Español (Latino) · AAC 2.0",
+            "title": "Latino",
+            "language": "spa",
+            "language_code": "es",
+            "codec": "aac",
+            "channels": 2,
+            "is_default": false,
+            "is_selected": true
+          }
         ],
         "subtitle_tracks": [
-          { "index": 2, "codec": "subrip", "language": "spa", "title": "Español" }
+          { "index": 3, "codec": "subrip", "language": "spa", "title": "Español", "is_default": false }
         ],
         "external_subtitles": [
           {
-            "key": "movies/Titulo (2025)/Titulo (2025).es.vtt",
             "language": "es",
             "format": "vtt",
             "url": "https://<account>.r2.cloudflarestorage.com/..."
@@ -443,9 +473,15 @@ Entrega video `video/mp4` fragmentado al vuelo desde FFmpeg.
 4. **Auto-Fallback obligatorio:** Si el player nativo (`media_kit` / ExoPlayer) lanza un error de decodificación o formato en modo `direct` o `remux`, cambiar automáticamente 1 vez a:
    `${baseUrl}${compatible_stream_url}&force=transcode&start=${displayTime.floor()}`
    y mostrar un toast/aviso *"Activando modo compatible (H.264 + AAC)"*.
-5. **Subtítulos externos:** Cargar `stream.external_subtitles` (`.vtt` / `.srt`) en el reproductor usando sus URLs firmadas.
-6. **Episodio siguiente automático:** Al terminar (`onCompleted`), guardar progreso (`completed: true`) y si `next_episode != null`, mostrar countdown de 5s o pasar automáticamente a `GET /api/stream/{itemId}?episode_id={next_episode.jellyfin_item_id}`.
-7. **Renovación de URL R2:** Las URLs presigned y el token `st` duran **4 horas**. Si falla por `403` tras pausar varias horas, re-llamar a `GET /api/stream/{itemId}`.
+5. **Selección y cambio de pistas de audio (Multi-Audio):**
+   - El backend ya selecciona automáticamente la pista preferida (`preferred_audio_language` → `profile.preferences.audio_language` → `'es'`, priorizando variantes Latino cuando hay varias pistas en español) y devuelve `selected_audio_stream_index`, `selected_audio_track_order` y `audio_tracks` (con `is_selected: true`).
+   - **En `remux` / `transcode`:** `compatible_stream_url` ya lleva el `AudioTrackOrder` firmado dentro del token `?st=<HMAC>` (FFmpeg mapea `-map 0:v:0 -map 0:a:<track_order>?`), por lo que el stream arranca en Español directamente.
+   - **En `direct` (`direct_stream_url`):** el archivo MKV/MP4 llega completo desde R2 (0% CPU). Al cargarse las pistas nativas en `media_kit` / ExoPlayer, NO dejar la pista 0 por defecto del contenedor: activar automáticamente la pista que corresponda a `selected_audio_track_order` / `is_selected == true` (emparejando primero por idioma normalizado `es`/`spa`/`es-419`/`lat` y luego por posición `track_order`). Si el reproductor nativo no soporta cambio de pista en Direct Play para ese archivo, hacer fallback a `${baseUrl}${compatible_stream_url}&start=${displayTime.floor()}` (que ya hace remux rápido en español).
+   - **Al cambiar de audio manualmente desde la UI:** en `direct` con soporte nativo, cambiar la pista en caliente sin recargar; en `remux`/`transcode` (o sin cambio en caliente), llamar nuevamente a `GET /api/stream/{itemId}?client=androidtv&episode_id={epId}&audio_stream_index={track.index}` y reanudar en `displayTime` (`&start=${pos}`).
+   - **Persistencia en el perfil:** permitir guardar el idioma preferido con `PUT /api/profiles/{id}` enviando `{ "preferences": { "audio_language": "es" } }`.
+6. **Subtítulos externos:** Cargar `stream.external_subtitles` (`.vtt` / `.srt`) en el reproductor usando sus URLs firmadas.
+7. **Episodio siguiente automático:** Al terminar (`onCompleted`), guardar progreso (`completed: true`) y si `next_episode != null`, mostrar countdown de 5s o pasar automáticamente a `GET /api/stream/{itemId}?episode_id={next_episode.jellyfin_item_id}&preferred_audio_language={activeLang}`.
+8. **Renovación de URL R2:** Las URLs presigned y el token `st` duran `STREAM_URL_TTL_MINUTES` (60 min por defecto). Si falla por `401`/`403` tras pausar largo tiempo, re-llamar a `GET /api/stream/{itemId}`.
 
 ---
 

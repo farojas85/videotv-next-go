@@ -228,11 +228,12 @@ func (a *API) SelectProfile(w http.ResponseWriter, r *http.Request) {
 		"token":      tok,
 		"expires_in": int(ttl.Seconds()),
 		"profile": map[string]any{
-			"id":         target.ID,
-			"name":       target.Name,
-			"avatar_url": target.AvatarURL,
-			"is_kids":    target.IsKids,
-			"has_pin":    target.HasPin,
+			"id":          target.ID,
+			"name":        target.Name,
+			"avatar_url":  target.AvatarURL,
+			"is_kids":     target.IsKids,
+			"has_pin":     target.HasPin,
+			"preferences": preferencesToMap(targetRow.Preferences),
 		},
 	})
 }

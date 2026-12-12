@@ -14,11 +14,12 @@ import (
 const mediaCmdTimeout = 30 * time.Second
 
 type TrackInfo struct {
-	Index    int    `json:"index"`
-	Codec    string `json:"codec"`
-	Language string `json:"language,omitempty"`
-	Title    string `json:"title,omitempty"`
-	Channels int    `json:"channels,omitempty"`
+	Index     int    `json:"index"`
+	Codec     string `json:"codec"`
+	Language  string `json:"language,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Channels  int    `json:"channels,omitempty"`
+	IsDefault bool   `json:"is_default,omitempty"`
 }
 
 type EmbeddedTags struct {
@@ -163,9 +164,10 @@ type ffprobeOutput struct {
 		Width     int               `json:"width"`
 		Height    int               `json:"height"`
 		Channels  int               `json:"channels"`
-		Duration  string            `json:"duration"`
-		BitRate   string            `json:"bit_rate"`
-		Tags      map[string]string `json:"tags"`
+		Duration    string            `json:"duration"`
+		BitRate     string            `json:"bit_rate"`
+		Tags        map[string]string `json:"tags"`
+		Disposition map[string]int    `json:"disposition"`
 	} `json:"streams"`
 }
 
@@ -209,18 +211,20 @@ func ParseFFprobeJSON(data []byte) (*ProbeInfo, error) {
 			}
 		case "audio":
 			info.AudioTracks = append(info.AudioTracks, TrackInfo{
-				Index:    s.Index,
-				Codec:    s.CodecName,
-				Language: tagLookup(s.Tags, "language"),
-				Title:    tagLookup(s.Tags, "title"),
-				Channels: s.Channels,
+				Index:     s.Index,
+				Codec:     s.CodecName,
+				Language:  tagLookup(s.Tags, "language"),
+				Title:     tagLookup(s.Tags, "title"),
+				Channels:  s.Channels,
+				IsDefault: s.Disposition["default"] == 1,
 			})
 		case "subtitle":
 			info.SubtitleTracks = append(info.SubtitleTracks, TrackInfo{
-				Index:    s.Index,
-				Codec:    s.CodecName,
-				Language: tagLookup(s.Tags, "language"),
-				Title:    tagLookup(s.Tags, "title"),
+				Index:     s.Index,
+				Codec:     s.CodecName,
+				Language:  tagLookup(s.Tags, "language"),
+				Title:     tagLookup(s.Tags, "title"),
+				IsDefault: s.Disposition["default"] == 1,
 			})
 		}
 	}

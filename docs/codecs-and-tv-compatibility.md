@@ -65,10 +65,11 @@ La API responde con todo listo para reproducir sin lógica duplicada en el clien
 ```
 
 ### Reglas para Clientes (Web y Apps de TV)
-1. Si `recommended_mode === "direct"` (o `"hls"`), reproducir `direct_stream_url` directamente desde Cloudflare R2.
-2. Si `recommended_mode === "remux"` o `"transcode"`, reproducir `compatible_stream_url` (añadiendo `&start=<segundos>` para reanudar o hacer seek).
-3. **Auto-fallback obligatorio:** si el reproductor del dispositivo dispara error de decodificación al intentar `direct_stream_url`, cambiar automáticamente a `${compatible_stream_url}&force=transcode&start=<segundo_actual>`.
-4. **Seguridad del endpoint `/transcode`:** usa un token HMAC-SHA256 firmado de corta duración (`?st=`, válido 4 h y vinculado a `itemId` + `r2_key`), por lo que el reproductor nativo (ExoPlayer, AVPlayer, `<video>`) nunca necesita enviar el JWT en la URL.
+1. Si `recommended_mode === "direct"` (o `"hls"`), reproducir `direct_stream_url` directamente (redirige 302 a Cloudflare R2 con 0% CPU). En archivos multi-audio, activar la pista indicada por `selected_audio_track_order` / `audio_tracks` (`is_selected == true`) en el reproductor nativo (`media_kit` / ExoPlayer / AVPlayer).
+2. Si `recommended_mode === "remux"` o `"transcode"`, reproducir `compatible_stream_url` (añadiendo `&start=<segundos>` para reanudar o hacer seek). El token firmado `?st=<HMAC>` ya incluye la pista de audio seleccionada (`-map 0:a:<track_order>?`).
+3. **Cambio de pista de audio:** enviar `?audio_stream_index={track.index}` (o `?preferred_audio_language=es`) a `GET /api/stream/{itemId}` cuando se necesite recargar en modo `remux`/`transcode`; en `direct` sobre reproductores nativos, cambiar la pista en caliente usando `track_order` o idioma.
+4. **Auto-fallback obligatorio:** si el reproductor del dispositivo dispara error de decodificación al intentar `direct_stream_url`, cambiar automáticamente a `${compatible_stream_url}&force=transcode&start=<segundo_actual>`. Si falla solo el cambio de pista de audio en Direct Play sobre video H.264, usar `${compatible_stream_url}&start=<segundo_actual>` (sin `force=transcode`) para remux rápido (~2–5% CPU).
+5. **Seguridad del endpoint `/transcode`:** usa un token HMAC-SHA256 firmado de corta duración (`?st=`, vinculado a `itemId`, `user_id`, `profile_id`, `r2_key` y `audio_track_order`), por lo que el reproductor nativo (ExoPlayer, AVPlayer, `<video>`) nunca necesita enviar el JWT en la URL.
 
 ---
 

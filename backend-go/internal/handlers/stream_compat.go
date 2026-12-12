@@ -40,11 +40,17 @@ func parseClientProfileFromRequest(r *http.Request) transcode.ClientProfile {
 }
 
 func extractMediaProfileFromMetadata(meta map[string]any, r2Key string) transcode.MediaProfile {
-	audioCodec := ""
-	if rawTracks, ok := meta["AudioTracks"].([]any); ok && len(rawTracks) > 0 {
-		if first, ok := rawTracks[0].(map[string]any); ok {
-			if c, ok := first["codec"].(string); ok {
-				audioCodec = strings.TrimSpace(c)
+	return extractMediaProfileWithAudio(meta, r2Key, "")
+}
+
+func extractMediaProfileWithAudio(meta map[string]any, r2Key, selectedAudioCodec string) transcode.MediaProfile {
+	audioCodec := strings.TrimSpace(selectedAudioCodec)
+	if audioCodec == "" {
+		if rawTracks, ok := meta["AudioTracks"].([]any); ok && len(rawTracks) > 0 {
+			if first, ok := rawTracks[0].(map[string]any); ok {
+				if c, ok := first["codec"].(string); ok {
+					audioCodec = strings.TrimSpace(c)
+				}
 			}
 		}
 	}
@@ -54,6 +60,43 @@ func extractMediaProfileFromMetadata(meta map[string]any, r2Key string) transcod
 		AudioCodec:      audioCodec,
 		Resolution:      metadataString(meta, "Resolution"),
 		DurationSeconds: metadataInt(meta, "DurationSeconds"),
+	}
+}
+
+// applyWebMultiAudioDecision promotes Web Direct Play to a low-CPU FFmpeg remux when
+// the selected audio track is not the container's first audio track (track_order > 0),
+// because standard web browsers (Chrome/Edge/Firefox) do not expose multi-audio switching
+// on HTML5 <video> Direct Play and would otherwise always play Track 0 (e.g. English).
+// Native TV/mobile clients (androidtv, android, firetv, appletv, tizen, webos, roku)
+// keep Direct Play (0% VPS CPU) and switch embedded tracks natively via media_kit/ExoPlayer/AVPlayer.
+func applyWebMultiAudioDecision(decision transcode.PlaybackDecision, media transcode.MediaProfile, client transcode.ClientProfile, audioSel AudioSelectionResult) transcode.PlaybackDecision {
+	if client.Client != "web" || decision.Mode != "direct" || audioSel.Selected == nil || !audioSel.HasMultiple {
+		return decision
+	}
+	if audioSel.Selected.TrackOrder <= 0 {
+		return decision
+	}
+
+	vc := strings.ToLower(strings.TrimSpace(media.VideoCodec))
+	ac := strings.ToLower(strings.TrimSpace(audioSel.Selected.Codec))
+	canCopyVideo := vc == "" || vc == "h264" || vc == "avc" || vc == "avc1"
+	canCopyAudio := ac == "aac" || ac == "mp3"
+
+	if canCopyVideo {
+		return transcode.PlaybackDecision{
+			Mode:          "remux",
+			CanDirectPlay: false,
+			VideoCopy:     true,
+			AudioCopy:     canCopyAudio,
+			Reason:        "Remux rápido a MP4 con la pista de audio seleccionada (" + audioSel.Selected.DisplayTitle + ").",
+		}
+	}
+	return transcode.PlaybackDecision{
+		Mode:          "transcode",
+		CanDirectPlay: false,
+		VideoCopy:     false,
+		AudioCopy:     false,
+		Reason:        "Transcodificación compatible con la pista de audio seleccionada (" + audioSel.Selected.DisplayTitle + ").",
 	}
 }
 
@@ -72,6 +115,7 @@ type streamTokenContext struct {
 	ProfileID           string
 	IsKids              bool
 	R2Key               string
+	AudioTrackOrder     int
 	AllowForceTranscode bool
 }
 
@@ -116,14 +160,25 @@ func (a *API) buildDirectStreamURL(r *http.Request, sc streamTokenContext) strin
 }
 
 // buildCompatibleStreamURL generates a signed, user-bound, short-lived stream endpoint URL for <video> and TV players.
-func (a *API) buildCompatibleStreamURL(sc streamTokenContext, decision transcode.PlaybackDecision) string {
+// When the primary decision is "direct" (e.g. Android TV Direct Play), this fallback URL still embeds the selected
+// AudioTrackOrder and uses fast H.264 remux when possible (so audio-switch fallback stays ~2-5% CPU), while
+// supporting ?force=transcode for full universal H.264 + AAC transcoding on decode errors.
+func (a *API) buildCompatibleStreamURL(sc streamTokenContext, decision transcode.PlaybackDecision, media transcode.MediaProfile) string {
 	mode := decision.Mode
 	videoCopy := decision.VideoCopy
 	audioCopy := decision.AudioCopy
 	if mode != "remux" && mode != "transcode" {
-		mode = "transcode"
-		videoCopy = false
-		audioCopy = false
+		vc := strings.ToLower(strings.TrimSpace(media.VideoCodec))
+		ac := strings.ToLower(strings.TrimSpace(media.AudioCodec))
+		if vc == "h264" || vc == "avc" || vc == "avc1" {
+			mode = "remux"
+			videoCopy = true
+			audioCopy = ac == "aac" || ac == "mp3"
+		} else {
+			mode = "transcode"
+			videoCopy = false
+			audioCopy = false
+		}
 	}
 
 	tok := transcode.SignStreamToken(a.cfg.EffectiveStreamSecret(), transcode.StreamTokenPayload{
@@ -136,6 +191,7 @@ func (a *API) buildCompatibleStreamURL(sc streamTokenContext, decision transcode
 		Mode:                mode,
 		VideoCopy:           videoCopy,
 		AudioCopy:           audioCopy,
+		AudioTrackOrder:     sc.AudioTrackOrder,
 		AllowForceTranscode: sc.AllowForceTranscode,
 		Exp:                 time.Now().Add(a.streamTokenTTL()).Unix(),
 	})
@@ -311,7 +367,7 @@ func (a *API) TranscodeStream(w http.ResponseWriter, r *http.Request) {
 		audioCopy = false
 	}
 
-	if err := a.streamer.StreamForUser(r.Context(), w, payload.UserID, sourceURL, startSeconds, mode, videoCopy, audioCopy); err != nil {
+	if err := a.streamer.StreamForUserWithAudio(r.Context(), w, payload.UserID, sourceURL, startSeconds, mode, videoCopy, audioCopy, payload.AudioTrackOrder); err != nil {
 		if errors.Is(err, transcode.ErrBusy) || errors.Is(err, transcode.ErrUserBusy) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error", "message": err.Error()})
 			return

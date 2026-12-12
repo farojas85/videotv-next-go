@@ -4,8 +4,33 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import Hls from 'hls.js';
 import { ApiError, apiFetch, buildLoginRedirectUrl } from '@/lib/api';
-import type { EpisodeItem, StreamResponse } from '@/lib/types';
+import type { AudioTrack, EpisodeItem, StreamResponse } from '@/lib/types';
 import { Badge, Button, Skeleton, useToast } from '@/components/ui';
+
+type NativeAudioTrackList = {
+  length: number;
+  [index: number]: { enabled: boolean; language?: string; label?: string };
+};
+
+type VideoWithAudioTracks = HTMLVideoElement & {
+  audioTracks?: NativeAudioTrackList;
+};
+
+function fmtChannels(ch?: number): string {
+  if (!ch) return '';
+  if (ch === 1) return 'Mono';
+  if (ch === 2) return '2.0';
+  if (ch === 6) return '5.1';
+  if (ch === 8) return '7.1';
+  return `${ch}ch`;
+}
+
+function getTrackBadge(track?: AudioTrack | null, fallbackLang?: string): string {
+  if (track?.language_code) return track.language_code.toUpperCase();
+  if (track?.language && track.language.toLowerCase() !== 'und') return track.language.slice(0, 3).toUpperCase();
+  if (fallbackLang) return fallbackLang.toUpperCase();
+  return 'ES';
+}
 
 function fmtTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0:00';
@@ -31,10 +56,16 @@ function WatchContent() {
   const hlsRef = useRef<Hls | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const autoFallbackDoneRef = useRef(false);
+  const sessionAudioLangRef = useRef<string | null>(null);
+  const resumeOverrideRef = useRef<number | null>(null);
 
   const episodeParam = searchParams.get('episode_id') || '';
   const [streamData, setStreamData] = useState<StreamResponse['data'] | null>(null);
   const [loading, setLoading] = useState(true);
+  const [switchingAudio, setSwitchingAudio] = useState(false);
+  const [savingAudioPref, setSavingAudioPref] = useState(false);
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
+  const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | null>(null);
   const [error, setError] = useState('');
   const [playbackError, setPlaybackError] = useState('');
   const [retryTick, setRetryTick] = useState(0);
@@ -56,42 +87,69 @@ function WatchContent() {
   const [controlsVisible, setControlsVisible] = useState(true);
   const [hoverTime, setHoverTime] = useState<{ x: number; time: number } | null>(null);
 
-  const loadStream = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    setPlaybackError('');
-    autoFallbackDoneRef.current = false;
-    setForceTranscode(false);
-    try {
-      const qs = new URLSearchParams({ client: 'web' });
-      if (episodeParam) qs.set('episode_id', episodeParam);
-      const res = await apiFetch<StreamResponse>(`/api/stream/${params.itemId}?${qs.toString()}`);
-      setStreamData(res.data);
-      const rec = (res.data.stream.recommended_mode || 'direct') as ActiveMode;
-      setActiveMode(rec);
-      const resumeAt = res.data.progress?.position_seconds || 0;
-      if (rec === 'remux' || rec === 'transcode') {
-        setStreamOffset(resumeAt > 5 ? resumeAt : 0);
+  const loadStream = useCallback(
+    async (opts?: { audioStreamIndex?: number; preferredLanguage?: string; resumeSeconds?: number; silent?: boolean }) => {
+      if (opts?.silent) {
+        setSwitchingAudio(true);
       } else {
-        setStreamOffset(0);
+        setLoading(true);
       }
-      if (res.data.active_episode?.season) {
-        setSelectedSeason(res.data.active_episode.season);
+      setError('');
+      setPlaybackError('');
+      autoFallbackDoneRef.current = false;
+      setForceTranscode(false);
+      try {
+        const qs = new URLSearchParams({ client: 'web' });
+        if (episodeParam) qs.set('episode_id', episodeParam);
+        if (typeof opts?.audioStreamIndex === 'number') {
+          qs.set('audio_stream_index', String(opts.audioStreamIndex));
+        }
+        const prefLang = opts?.preferredLanguage || sessionAudioLangRef.current;
+        if (prefLang) {
+          qs.set('preferred_audio_language', prefLang);
+        }
+        const res = await apiFetch<StreamResponse>(`/api/stream/${params.itemId}?${qs.toString()}`);
+        setStreamData(res.data);
+        const rec = (res.data.stream.recommended_mode || 'direct') as ActiveMode;
+        setActiveMode(rec);
+        setSelectedAudioIndex(res.data.stream.selected_audio_stream_index ?? null);
+
+        const resumeAt =
+          typeof opts?.resumeSeconds === 'number' && Number.isFinite(opts.resumeSeconds)
+            ? Math.max(0, Math.floor(opts.resumeSeconds))
+            : res.data.progress?.position_seconds || 0;
+
+        if (typeof opts?.resumeSeconds === 'number') {
+          resumeOverrideRef.current = resumeAt;
+        } else {
+          resumeOverrideRef.current = null;
+        }
+
+        if (rec === 'remux' || rec === 'transcode') {
+          setStreamOffset(resumeAt > 5 || typeof opts?.resumeSeconds === 'number' ? resumeAt : 0);
+        } else {
+          setStreamOffset(0);
+        }
+        if (res.data.active_episode?.season) {
+          setSelectedSeason(res.data.active_episode.season);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'profile_required') {
+          router.replace('/profiles');
+          return;
+        }
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace(buildLoginRedirectUrl(`/watch/${params.itemId}${episodeParam ? `?episode_id=${episodeParam}` : ''}`));
+          return;
+        }
+        setError(err instanceof Error ? err.message : 'No autorizado para reproducir este contenido.');
+      } finally {
+        setLoading(false);
+        setSwitchingAudio(false);
       }
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'profile_required') {
-        router.replace('/profiles');
-        return;
-      }
-      if (err instanceof ApiError && err.status === 401) {
-        router.replace(buildLoginRedirectUrl(`/watch/${params.itemId}${episodeParam ? `?episode_id=${episodeParam}` : ''}`));
-        return;
-      }
-      setError(err instanceof Error ? err.message : 'No autorizado para reproducir este contenido.');
-    } finally {
-      setLoading(false);
-    }
-  }, [params.itemId, episodeParam, router]);
+    },
+    [params.itemId, episodeParam, router]
+  );
 
   useEffect(() => {
     loadStream();
@@ -102,6 +160,20 @@ function WatchContent() {
   const nextEpisode = streamData?.next_episode ?? null;
   const playableItemId = streamData?.playable_item_id || streamData?.media.jellyfin_item_id || params.itemId;
   const mediaInfo = streamData?.stream.media_info;
+  const audioTracks = useMemo(() => streamData?.stream.audio_tracks ?? [], [streamData?.stream.audio_tracks]);
+  const externalSubtitles = useMemo(
+    () => (streamData?.stream.external_subtitles ?? []).filter((s) => s.format?.toLowerCase() === 'vtt'),
+    [streamData?.stream.external_subtitles]
+  );
+  const hasMultipleAudioTracks = Boolean(streamData?.stream.has_multiple_audio_tracks || audioTracks.length > 1);
+  const activeAudioTrack = useMemo(() => {
+    if (audioTracks.length === 0) return null;
+    if (selectedAudioIndex !== null) {
+      const byIdx = audioTracks.find((t) => t.index === selectedAudioIndex);
+      if (byIdx) return byIdx;
+    }
+    return audioTracks.find((t) => t.is_selected) ?? audioTracks[0];
+  }, [audioTracks, selectedAudioIndex]);
   const isTranscoded = activeMode === 'remux' || activeMode === 'transcode';
 
   const effectiveDuration = useMemo(() => {
@@ -173,12 +245,23 @@ function WatchContent() {
     }
 
     const isHlsSource = sourceUrl.includes('.m3u8');
-    const resumeAt = streamData.progress?.position_seconds || 0;
+    const overridePos = resumeOverrideRef.current;
+    const resumeAt = overridePos !== null ? overridePos : streamData.progress?.position_seconds || 0;
 
     const applyResume = () => {
-      if (!isTranscoded && resumeAt > 5 && video.duration && resumeAt < video.duration - 10) {
+      // If playing Direct Play in a browser exposing HTML5 audioTracks (e.g. Safari), select the desired track
+      const nativeTracks = (video as VideoWithAudioTracks).audioTracks;
+      const desiredOrder = streamData.stream.selected_audio_track_order;
+      if (!isTranscoded && nativeTracks && nativeTracks.length > 1 && typeof desiredOrder === 'number' && desiredOrder >= 0 && desiredOrder < nativeTracks.length) {
+        for (let i = 0; i < nativeTracks.length; i++) {
+          nativeTracks[i].enabled = i === desiredOrder;
+        }
+      }
+
+      if (!isTranscoded && (overridePos !== null || resumeAt > 5) && video.duration && resumeAt < video.duration - 5) {
         video.currentTime = resumeAt;
       }
+      resumeOverrideRef.current = null;
       video.play().catch(() => {});
     };
 
@@ -280,6 +363,68 @@ function WatchContent() {
     revealControls();
   }, [revealControls]);
 
+  const handleSelectAudioTrack = useCallback(
+    (track: AudioTrack) => {
+      setAudioMenuOpen(false);
+      if (track.language_code) {
+        sessionAudioLangRef.current = track.language_code;
+      }
+      if (activeAudioTrack && track.index === activeAudioTrack.index) {
+        return;
+      }
+
+      // Hot-switch on Direct Play if browser supports native video.audioTracks (Safari/WebKit)
+      const video = videoRef.current as VideoWithAudioTracks | null;
+      if (!isTranscoded && video?.audioTracks && video.audioTracks.length > 1 && track.track_order < video.audioTracks.length) {
+        for (let i = 0; i < video.audioTracks.length; i++) {
+          video.audioTracks[i].enabled = i === track.track_order;
+        }
+        setSelectedAudioIndex(track.index);
+        toast.info(`Audio cambiado a ${track.display_title}`);
+        return;
+      }
+
+      // Otherwise reload stream via backend with exact audio_stream_index preserving current second
+      const currentPos = Math.floor(displayTime);
+      saveProgress(false);
+      toast.info(`Cambiando audio a ${track.display_title}...`);
+      void loadStream({
+        audioStreamIndex: track.index,
+        preferredLanguage: track.language_code ?? undefined,
+        resumeSeconds: currentPos,
+        silent: true,
+      });
+    },
+    [activeAudioTrack, isTranscoded, displayTime, saveProgress, loadStream, toast]
+  );
+
+  const handleSavePreferredLanguage = useCallback(
+    async (langCode: string) => {
+      const profileId = localStorage.getItem('videotv_profile_id');
+      const isKids = localStorage.getItem('videotv_profile_is_kids') === '1';
+      if (!profileId || isKids) {
+        toast.info('Sal del perfil infantil para cambiar el idioma predeterminado del perfil.');
+        return;
+      }
+      setSavingAudioPref(true);
+      try {
+        await apiFetch(`/api/profiles/${profileId}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            preferences: { audio_language: langCode },
+          }),
+        });
+        sessionAudioLangRef.current = langCode;
+        toast.success(`Idioma preferido "${langCode.toUpperCase()}" guardado en tu perfil.`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'No se pudo guardar la preferencia de idioma.');
+      } finally {
+        setSavingAudioPref(false);
+      }
+    },
+    [toast]
+  );
+
   // Keyboard shortcuts
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -302,8 +447,17 @@ function WatchContent() {
       } else if (e.key.toLowerCase() === 'm') {
         e.preventDefault();
         toggleMute();
-      } else if (e.key === 'Escape' && !document.fullscreenElement) {
-        router.back();
+      } else if (e.key.toLowerCase() === 'a' && audioTracks.length > 0) {
+        e.preventDefault();
+        setAudioMenuOpen((open) => !open);
+        revealControls();
+      } else if (e.key === 'Escape') {
+        if (audioMenuOpen) {
+          e.preventDefault();
+          setAudioMenuOpen(false);
+        } else if (!document.fullscreenElement) {
+          router.back();
+        }
       }
     };
     document.addEventListener('fullscreenchange', onFsChange);
@@ -312,7 +466,7 @@ function WatchContent() {
       document.removeEventListener('fullscreenchange', onFsChange);
       window.removeEventListener('keydown', onKey);
     };
-  }, [togglePlay, seekBy, toggleFullscreen, toggleMute, router]);
+  }, [togglePlay, seekBy, toggleFullscreen, toggleMute, revealControls, audioTracks.length, audioMenuOpen, router]);
 
   function handleVideoError() {
     // Automatic fallback to universal FFmpeg transcode if Direct Play or Remux fails in browser
@@ -353,7 +507,7 @@ function WatchContent() {
             <Button variant="secondary" onClick={() => router.back()}>
               ← Volver
             </Button>
-            <Button onClick={loadStream}>Reintentar</Button>
+            <Button onClick={() => loadStream()}>Reintentar</Button>
           </div>
         </div>
       </main>
@@ -437,7 +591,7 @@ function WatchContent() {
         ref={containerRef}
         onMouseMove={revealControls}
         onMouseLeave={() => {
-          if (isPlaying) setControlsVisible(false);
+          if (isPlaying && !audioMenuOpen) setControlsVisible(false);
         }}
         style={{
           position: 'relative',
@@ -481,6 +635,7 @@ function WatchContent() {
             }
           }}
           playsInline
+          crossOrigin={externalSubtitles.length > 0 ? 'anonymous' : undefined}
           style={{
             width: '100%',
             height: '100%',
@@ -489,7 +644,17 @@ function WatchContent() {
             background: '#000',
             cursor: 'pointer',
           }}
-        />
+        >
+          {externalSubtitles.map((sub, idx) => (
+            <track
+              key={`${sub.language}-${idx}`}
+              kind="subtitles"
+              src={sub.url}
+              srcLang={sub.language}
+              label={sub.language.toUpperCase()}
+            />
+          ))}
+        </video>
 
         {playbackError && (
           <div
@@ -517,7 +682,7 @@ function WatchContent() {
                 >
                   Reintentar en Modo Compatible
                 </Button>
-                <Button variant="secondary" onClick={loadStream}>
+                <Button variant="secondary" onClick={() => loadStream()}>
                   Renovar URL R2
                 </Button>
               </div>
@@ -636,7 +801,106 @@ function WatchContent() {
               </span>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', position: 'relative' }}>
+              {audioTracks.length > 0 && (
+                <div style={{ position: 'relative' }}>
+                  <Button
+                    variant={hasMultipleAudioTracks ? 'secondary' : 'ghost'}
+                    size="sm"
+                    loading={switchingAudio}
+                    onClick={() => setAudioMenuOpen((open) => !open)}
+                    aria-haspopup="menu"
+                    aria-expanded={audioMenuOpen}
+                    aria-label="Seleccionar pista de audio"
+                  >
+                    Audio · {getTrackBadge(activeAudioTrack, streamData.stream.preferred_audio_language)}
+                  </Button>
+
+                  {audioMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Pistas de audio"
+                      style={{
+                        position: 'absolute',
+                        right: 0,
+                        bottom: 'calc(100% + 10px)',
+                        minWidth: 270,
+                        maxWidth: 340,
+                        background: 'rgba(11, 17, 32, 0.97)',
+                        border: '1px solid var(--vtv-border-strong)',
+                        borderRadius: 12,
+                        padding: '0.6rem',
+                        boxShadow: 'var(--vtv-shadow-lg)',
+                        display: 'grid',
+                        gap: '0.35rem',
+                        zIndex: 25,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.2rem 0.35rem' }}>
+                        <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--vtv-text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                          Pistas de audio
+                        </span>
+                        <Badge tone="teal">{audioTracks.length}</Badge>
+                      </div>
+
+                      {audioTracks.map((track) => {
+                        const isActive = activeAudioTrack ? track.index === activeAudioTrack.index : track.is_selected;
+                        const chLabel = fmtChannels(track.channels);
+                        return (
+                          <button
+                            key={`${track.index}-${track.track_order}`}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isActive}
+                            onClick={() => handleSelectAudioTrack(track)}
+                            style={{
+                              textAlign: 'left',
+                              width: '100%',
+                              padding: '0.55rem 0.65rem',
+                              borderRadius: 8,
+                              border: isActive ? '1px solid var(--vtv-teal-bright)' : '1px solid transparent',
+                              background: isActive ? 'rgba(20, 184, 166, 0.16)' : 'rgba(15, 23, 42, 0.65)',
+                              color: 'var(--vtv-text)',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '0.6rem',
+                            }}
+                          >
+                            <div style={{ minWidth: 0, display: 'grid', gap: '0.12rem' }}>
+                              <span style={{ fontSize: '0.86rem', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {track.display_title}
+                              </span>
+                              <span style={{ fontSize: '0.72rem', color: 'var(--vtv-text-muted)' }}>
+                                {(track.language_code || track.language || 'und').toUpperCase()}
+                                {track.codec ? ` · ${track.codec.toUpperCase()}` : ''}
+                                {chLabel ? ` ${chLabel}` : ''}
+                              </span>
+                            </div>
+                            <span style={{ color: isActive ? 'var(--vtv-teal-bright)' : 'transparent', fontWeight: 700 }}>✓</span>
+                          </button>
+                        );
+                      })}
+
+                      {activeAudioTrack?.language_code && (
+                        <div style={{ borderTop: '1px solid var(--vtv-border)', paddingTop: '0.45rem', marginTop: '0.15rem' }}>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            loading={savingAudioPref}
+                            onClick={() => handleSavePreferredLanguage(activeAudioTrack.language_code!)}
+                            style={{ width: '100%', justifyContent: 'center', fontSize: '0.78rem' }}
+                          >
+                            Guardar {activeAudioTrack.language_code.toUpperCase()} como idioma del perfil
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <select
                 aria-label="Velocidad de reproducción"
                 value={speed}
@@ -671,7 +935,7 @@ function WatchContent() {
 
       <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.78rem', color: 'var(--vtv-text-muted)' }}>
         <span>
-          Atajos: <code>Espacio</code> Pausar · <code>←/→</code> ±10s · <code>F</code> Pantalla completa · <code>M</code> Silenciar
+          Atajos: <code>Espacio</code> Pausar · <code>←/→</code> ±10s · <code>A</code> Audio · <code>F</code> Pantalla completa · <code>M</code> Silenciar
           {streamData.stream.reason ? ` · ${streamData.stream.reason}` : ''}
         </span>
       </div>
