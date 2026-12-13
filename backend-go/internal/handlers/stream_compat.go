@@ -256,6 +256,9 @@ func (a *API) authorizeLiveStreamToken(ctx context.Context, payload *transcode.S
 	}
 	// Never allow a forged or stale R2Key that does not match the catalog row's current path.
 	if payload.R2Key != "" && dbKey != payload.R2Key {
+		if optKey := optimizedKeyFor(meta, dbKey); optKey != "" && optKey == payload.R2Key {
+			return optKey, http.StatusOK, ""
+		}
 		return "", http.StatusUnauthorized, "Token de stream desactualizado."
 	}
 
@@ -367,7 +370,7 @@ func (a *API) TranscodeStream(w http.ResponseWriter, r *http.Request) {
 		audioCopy = false
 	}
 
-	if err := a.streamer.StreamForUserWithAudio(r.Context(), w, payload.UserID, sourceURL, startSeconds, mode, videoCopy, audioCopy, payload.AudioTrackOrder); err != nil {
+	if err := a.streamer.StreamSessionWithAudio(r.Context(), w, payload.UserID, itemID, sourceURL, startSeconds, mode, videoCopy, audioCopy, payload.AudioTrackOrder); err != nil {
 		if errors.Is(err, transcode.ErrBusy) || errors.Is(err, transcode.ErrUserBusy) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error", "message": err.Error()})
 			return

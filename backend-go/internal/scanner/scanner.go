@@ -540,7 +540,7 @@ func (s *Service) ScanBucket(ctx context.Context, prefix string) (*ScanSummary, 
 
 	for _, obj := range objects {
 		k := strings.TrimPrefix(strings.TrimSpace(obj.Key), "/")
-		if k == "" || strings.HasSuffix(k, "/") || strings.HasPrefix(k, "previews/") {
+		if k == "" || strings.HasSuffix(k, "/") || strings.HasPrefix(k, "previews/") || strings.HasPrefix(k, "optimized/") {
 			continue
 		}
 		pm := ParseKey(k)

@@ -34,6 +34,45 @@ type Streamer struct {
 
 	userMu     sync.Mutex
 	userActive map[string]int
+
+	sessMu   sync.Mutex
+	sessions map[string]*liveSession
+}
+
+type liveSession struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// StreamSessionWithAudio is like StreamForUserWithAudio but enforces a single live
+// session per user+video: a new request (seek, reconnect) cancels the previous ffmpeg
+// for the same key instead of failing with 503.
+func (s *Streamer) StreamSessionWithAudio(ctx context.Context, w http.ResponseWriter, userID, itemID, sourceURL string, startSeconds float64, mode string, videoCopy, audioCopy bool, audioTrackOrder int) error {
+	key := userID + "|" + itemID
+	sessCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	me := &liveSession{cancel: cancel, done: make(chan struct{})}
+	defer close(me.done)
+
+	s.sessMu.Lock()
+	prev := s.sessions[key]
+	s.sessions[key] = me
+	s.sessMu.Unlock()
+	if prev != nil {
+		prev.cancel()
+		select { // wait for the old ffmpeg to die and free its slot
+		case <-prev.done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	defer func() {
+		s.sessMu.Lock()
+		if s.sessions[key] == me {
+			delete(s.sessions, key)
+		}
+		s.sessMu.Unlock()
+	}()
+	return s.StreamForUserWithAudio(sessCtx, w, userID, sourceURL, startSeconds, mode, videoCopy, audioCopy, audioTrackOrder)
 }
 
 func NewStreamer(ffmpegPath string, maxConcurrent, threadsPerJob int) *Streamer {
@@ -64,6 +103,7 @@ func NewStreamerWithPerUser(ffmpegPath string, maxConcurrent, maxPerUser, thread
 		MaxJobTime:    defaultMaxJobTime,
 		sem:           make(chan struct{}, maxConcurrent),
 		userActive:    make(map[string]int),
+		sessions:      make(map[string]*liveSession),
 	}
 }
 

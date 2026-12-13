@@ -42,6 +42,14 @@ services:
       JELLYFIN_ACTIVE: ${JELLYFIN_ACTIVE:-false}
       JELLYFIN_SERVER_URL: ${JELLYFIN_SERVER_URL:-http://jellyfin:8096}
       JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      HLS_CACHE_DIR: /var/cache/videotv/hls
+      HLS_CACHE_TTL_HOURS: ${HLS_CACHE_TTL_HOURS:-24}
+      HLS_CACHE_MAX_GB: ${HLS_CACHE_MAX_GB:-20}
+      OPTIMIZE_ON_UPLOAD: ${OPTIMIZE_ON_UPLOAD:-true}
+      OPTIMIZE_CONCURRENCY: ${OPTIMIZE_CONCURRENCY:-1}
+      OPTIMIZE_WORK_DIR: /var/cache/videotv/optimize
+    volumes:
+      - transcode_cache:/var/cache/videotv
     depends_on:
       postgres:
         condition: service_healthy
@@ -91,5 +99,6 @@ networks:
 
 volumes:
   pg_data:
+  transcode_cache:
   jellyfin_config:
   jellyfin_cache:

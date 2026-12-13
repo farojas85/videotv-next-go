@@ -99,7 +99,13 @@ function WatchContent() {
       autoFallbackDoneRef.current = false;
       setForceTranscode(false);
       try {
-        const qs = new URLSearchParams({ client: 'web' });
+        const caps = detectBrowserCapabilities();
+        const qs = new URLSearchParams({
+          client: 'web',
+          vcodecs: caps.vcodecs.join(','),
+          acodecs: caps.acodecs.join(','),
+        });
+        if (caps.maxRes > 0) qs.set('max_res', String(caps.maxRes));
         if (episodeParam) qs.set('episode_id', episodeParam);
         if (typeof opts?.audioStreamIndex === 'number') {
           qs.set('audio_stream_index', String(opts.audioStreamIndex));
@@ -125,7 +131,8 @@ function WatchContent() {
           resumeOverrideRef.current = null;
         }
 
-        if (rec === 'remux' || rec === 'transcode') {
+        const compatIsHls = Boolean(res.data.stream.compatible_stream_url?.includes('.m3u8'));
+        if ((rec === 'remux' || rec === 'transcode') && !compatIsHls) {
           setStreamOffset(resumeAt > 5 || typeof opts?.resumeSeconds === 'number' ? resumeAt : 0);
         } else {
           setStreamOffset(0);
@@ -175,18 +182,20 @@ function WatchContent() {
     return audioTracks.find((t) => t.is_selected) ?? audioTracks[0];
   }, [audioTracks, selectedAudioIndex]);
   const isTranscoded = activeMode === 'remux' || activeMode === 'transcode';
+  const isHlsCompat = isTranscoded && Boolean(streamData?.stream.compatible_stream_url?.includes('.m3u8'));
+  const usesServerSeekOffset = isTranscoded && !isHlsCompat;
 
   const effectiveDuration = useMemo(() => {
-    if (!isTranscoded && Number.isFinite(rawDuration) && rawDuration > 0) {
+    if (!usesServerSeekOffset && Number.isFinite(rawDuration) && rawDuration > 0) {
       return rawDuration;
     }
     if (mediaInfo?.duration_seconds && mediaInfo.duration_seconds > 0) {
       return mediaInfo.duration_seconds;
     }
     return Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
-  }, [isTranscoded, rawDuration, mediaInfo?.duration_seconds]);
+  }, [usesServerSeekOffset, rawDuration, mediaInfo?.duration_seconds]);
 
-  const displayTime = isTranscoded ? streamOffset + rawVideoTime : rawVideoTime;
+  const displayTime = usesServerSeekOffset ? streamOffset + rawVideoTime : rawVideoTime;
 
   const availableSeasons = useMemo(() => {
     const set = new Set(episodes.map((ep) => ep.season || 1));
@@ -203,7 +212,7 @@ function WatchContent() {
       const video = videoRef.current;
       if (!video) return;
       const total = effectiveDuration;
-      const pos = isTranscoded ? streamOffset + video.currentTime : video.currentTime;
+      const pos = usesServerSeekOffset ? streamOffset + video.currentTime : video.currentTime;
       if (!total || total <= 0 || !Number.isFinite(pos)) return;
       const profileId = localStorage.getItem('videotv_profile_id');
       if (!profileId) return;
@@ -218,7 +227,7 @@ function WatchContent() {
         }),
       }).catch(() => {});
     },
-    [playableItemId, effectiveDuration, isTranscoded, streamOffset]
+    [playableItemId, effectiveDuration, usesServerSeekOffset, streamOffset]
   );
 
   // Initialize playback source according to activeMode & streamOffset
@@ -234,12 +243,19 @@ function WatchContent() {
 
     let sourceUrl = streamData.stream.direct_stream_url;
     if (isTranscoded && streamData.stream.compatible_stream_url) {
-      const sep = streamData.stream.compatible_stream_url.includes('?') ? '&' : '?';
-      const extra = new URLSearchParams();
-      if (streamOffset > 0) extra.set('start', String(Math.floor(streamOffset)));
-      if (forceTranscode || activeMode === 'transcode') extra.set('force', 'transcode');
-      const qs = extra.toString();
-      sourceUrl = qs ? `${streamData.stream.compatible_stream_url}${sep}${qs}` : streamData.stream.compatible_stream_url;
+      const compatUrl = streamData.stream.compatible_stream_url;
+      if (compatUrl.includes('.m3u8')) {
+        sourceUrl = forceTranscode
+          ? compatUrl.replace('/auto/index.m3u8', '/force/index.m3u8')
+          : compatUrl;
+      } else {
+        const sep = compatUrl.includes('?') ? '&' : '?';
+        const extra = new URLSearchParams();
+        if (streamOffset > 0) extra.set('start', String(Math.floor(streamOffset)));
+        if (forceTranscode || activeMode === 'transcode') extra.set('force', 'transcode');
+        const qs = extra.toString();
+        sourceUrl = qs ? `${compatUrl}${sep}${qs}` : compatUrl;
+      }
     } else if (streamData.stream.fallback_hls_url) {
       sourceUrl = streamData.stream.fallback_hls_url;
     }
@@ -258,7 +274,7 @@ function WatchContent() {
         }
       }
 
-      if (!isTranscoded && (overridePos !== null || resumeAt > 5) && video.duration && resumeAt < video.duration - 5) {
+      if (!usesServerSeekOffset && (overridePos !== null || resumeAt > 5) && video.duration && resumeAt < video.duration - 5) {
         video.currentTime = resumeAt;
       }
       resumeOverrideRef.current = null;
@@ -297,8 +313,14 @@ function WatchContent() {
       saveProgress(true);
       hlsRef.current?.destroy();
       hlsRef.current = null;
+      if (isHlsSource) {
+        const m = sourceUrl.match(/^(.*\/api\/stream\/[^/]+\/hls\/[^/]+)\//);
+        if (m) {
+          fetch(m[1], { method: 'DELETE', keepalive: true }).catch(() => {});
+        }
+      }
     };
-  }, [streamData, activeMode, forceTranscode, streamOffset, retryTick, isTranscoded, saveProgress]);
+  }, [streamData, activeMode, forceTranscode, streamOffset, retryTick, isTranscoded, usesServerSeekOffset, saveProgress]);
 
   const revealControls = useCallback(() => {
     setControlsVisible(true);
@@ -325,7 +347,7 @@ function WatchContent() {
   const seekTo = useCallback(
     (targetSeconds: number) => {
       const clamped = Math.min(Math.max(0, targetSeconds), effectiveDuration || Infinity);
-      if (isTranscoded) {
+      if (usesServerSeekOffset) {
         setStreamOffset(Math.floor(clamped));
         setRawVideoTime(0);
       } else if (videoRef.current) {
@@ -473,7 +495,8 @@ function WatchContent() {
     if (streamData?.stream.compatible_stream_url && !autoFallbackDoneRef.current) {
       autoFallbackDoneRef.current = true;
       const resumePos = Math.floor(displayTime);
-      setStreamOffset(resumePos);
+      resumeOverrideRef.current = resumePos;
+      setStreamOffset(streamData.stream.compatible_stream_url.includes('.m3u8') ? 0 : resumePos);
       setForceTranscode(true);
       setActiveMode('transcode');
       toast.info('Formato no nativo detectado. Activando modo compatible (H.264 + AAC)...');
@@ -550,7 +573,9 @@ function WatchContent() {
               size="sm"
               onClick={() => {
                 if (activeMode === 'direct') {
-                  setStreamOffset(Math.floor(displayTime));
+                  const pos = Math.floor(displayTime);
+                  resumeOverrideRef.current = pos;
+                  setStreamOffset(streamData.stream.compatible_stream_url?.includes('.m3u8') ? 0 : pos);
                   setForceTranscode(true);
                   setActiveMode('transcode');
                   toast.info('Cambiando a Modo Compatible (H.264 + AAC)');
@@ -1010,6 +1035,31 @@ function WatchContent() {
       )}
     </main>
   );
+}
+
+function detectBrowserCapabilities(): { vcodecs: string[]; acodecs: string[]; maxRes: number } {
+  if (typeof document === 'undefined') {
+    return { vcodecs: ['h264'], acodecs: ['aac', 'mp3'], maxRes: 0 };
+  }
+  const v = document.createElement('video');
+  const vcodecs: string[] = [];
+  if (v.canPlayType('video/mp4; codecs="avc1.640028"') !== '') vcodecs.push('h264');
+  if (v.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') !== '' || v.canPlayType('video/mp4; codecs="hev1.1.6.L120.90"') !== '') vcodecs.push('hevc');
+  if (v.canPlayType('video/webm; codecs="vp9"') !== '') vcodecs.push('vp9');
+  if (v.canPlayType('video/mp4; codecs="av01.0.08M.08"') !== '') vcodecs.push('av1');
+  if (vcodecs.length === 0) vcodecs.push('h264');
+
+  const acodecs: string[] = [];
+  if (v.canPlayType('audio/mp4; codecs="mp4a.40.2"') !== '') acodecs.push('aac');
+  if (v.canPlayType('audio/mpeg') !== '') acodecs.push('mp3');
+  if (v.canPlayType('audio/webm; codecs="opus"') !== '') acodecs.push('opus');
+  if (v.canPlayType('audio/mp4; codecs="ac-3"') !== '') acodecs.push('ac3');
+  if (v.canPlayType('audio/mp4; codecs="ec-3"') !== '') acodecs.push('eac3');
+  if (acodecs.length === 0) acodecs.push('aac', 'mp3');
+
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const maxDim = typeof window !== 'undefined' && window.screen ? Math.round(Math.min(window.screen.width, window.screen.height) * dpr) : 0;
+  return { vcodecs, acodecs, maxRes: maxDim >= 2160 ? 2160 : maxDim >= 1080 ? 1080 : 0 };
 }
 
 export default function WatchPage() {

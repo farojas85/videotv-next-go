@@ -501,7 +501,10 @@ func (a *API) resolveExternalSubtitles(ctx context.Context, meta map[string]any)
 	if meta == nil || a.r2 == nil {
 		return nil
 	}
-	raw, ok := meta["ExternalSubtitles"].([]any)
+	raw, ok := meta["SubtitlesVTT"].([]any) // WebVTT produced by the background optimizer
+	if !ok || len(raw) == 0 {
+		raw, ok = meta["ExternalSubtitles"].([]any)
+	}
 	if !ok || len(raw) == 0 {
 		return nil
 	}

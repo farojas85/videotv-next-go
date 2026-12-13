@@ -48,6 +48,14 @@ type Config struct {
 	OMDBAPIKey              string
 	FFprobePath             string
 	FFmpegPath              string
+	// HLS live sessions + transcoded segment cache
+	HLSCacheDir      string
+	HLSCacheTTLHours int
+	HLSCacheMaxGB    int
+	// Background optimization (H.264 + AAC stereo + faststart, subtitles to VTT)
+	OptimizeOnUpload    bool
+	OptimizeConcurrency int
+	OptimizeWorkDir     string
 }
 
 func Load() Config {
@@ -81,6 +89,12 @@ func Load() Config {
 		OMDBAPIKey:              os.Getenv("OMDB_API_KEY"),
 		FFprobePath:             envOr("FFPROBE_PATH", "ffprobe"),
 		FFmpegPath:              envOr("FFMPEG_PATH", "ffmpeg"),
+		HLSCacheDir:             envOr("HLS_CACHE_DIR", os.TempDir()+"/videotv-hls"),
+		HLSCacheTTLHours:        envInt("HLS_CACHE_TTL_HOURS", 24, 1, 720),
+		HLSCacheMaxGB:           envInt("HLS_CACHE_MAX_GB", 20, 1, 10000),
+		OptimizeOnUpload:        envBool("OPTIMIZE_ON_UPLOAD", true),
+		OptimizeConcurrency:     envInt("OPTIMIZE_CONCURRENCY", 1, 1, 8),
+		OptimizeWorkDir:         envOr("OPTIMIZE_WORK_DIR", os.TempDir()+"/videotv-optimize"),
 	}
 }
 

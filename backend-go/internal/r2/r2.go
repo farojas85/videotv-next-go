@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -209,6 +210,11 @@ func (c *Client) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, 
 func (c *Client) PutObject(ctx context.Context, key, contentType string, body io.Reader) error {
 	if !c.IsConfigured() {
 		return errNotConfigured
+	}
+	if f, ok := body.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && fi.Size() > multipartThreshold {
+			return c.putFileMultipart(ctx, key, contentType, f, fi.Size())
+		}
 	}
 	_, err := c.s3.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:      aws.String(c.bucket),

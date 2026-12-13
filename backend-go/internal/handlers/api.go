@@ -79,13 +79,15 @@ type API struct {
 	pinLimiter          *auth.KeyLimiter
 	pinLockout          *auth.LockoutGuard
 	transcodeLimiter    *auth.KeyLimiter
+	hls                 *transcode.HLSManager
+	optimizer           *transcode.Optimizer
 
 	cacheMu sync.RWMutex
 	cache   map[string]globalCatalogCache
 }
 
 func NewAPI(db *pgxpool.Pool, cfg config.Config, r2Client *r2.Client, tp *telemetry.WorkerPool, sc *scanner.Service, jfSync *scanner.JellyfinSyncer) *API {
-	return &API{
+	a := &API{
 		db:                  db,
 		cfg:                 cfg,
 		r2:                  r2Client,
@@ -101,6 +103,9 @@ func NewAPI(db *pgxpool.Pool, cfg config.Config, r2Client *r2.Client, tp *teleme
 		transcodeLimiter:    auth.NewKeyLimiter(rate.Every(15*time.Second), 4),
 		cache:               make(map[string]globalCatalogCache),
 	}
+	a.hls = transcode.NewHLSManager(a.streamer, cfg.HLSCacheDir, time.Duration(cfg.HLSCacheTTLHours)*time.Hour, hlsCacheMaxBytes(cfg.HLSCacheMaxGB))
+	a.optimizer = newOptimizerFor(a)
+	return a
 }
 
 func (a *API) invalidateCatalogCache() {
@@ -1366,6 +1371,7 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientProfile := parseClientProfileFromRequest(r)
+	applyDeviceCapabilities(r, &clientProfile)
 	preferredAudioLang := extractPreferredAudioLanguage(r, prof.Preferences)
 	requestedAudioIdx := parseOptionalIntQuery(r, "audio_stream_index")
 	requestedAudioOrder := parseOptionalIntQuery(r, "audio_track_order")
@@ -1385,6 +1391,26 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 	decision := transcode.DecidePlayback(mediaProfile, clientProfile)
 	decision = applyWebMultiAudioDecision(decision, mediaProfile, clientProfile, audioSel)
 
+	// Prefer the pre-built H.264 + AAC (+faststart) copy whenever the original would need live work.
+	usingOptimized := false
+	if decision.Mode != "direct" && decision.Mode != "hls" {
+		if optKey := optimizedKeyFor(activeMeta, r2Key); optKey != "" {
+			optMedia := mediaProfile
+			optMedia.Container, optMedia.VideoCodec, optMedia.AudioCodec = "mp4", "h264", "aac"
+			optSel := audioSel
+			if audioSel.Selected != nil {
+				sel := *audioSel.Selected
+				sel.Codec = "aac"
+				optSel.Selected = &sel
+			}
+			optDecision := applyWebMultiAudioDecision(transcode.DecidePlayback(optMedia, clientProfile), optMedia, clientProfile, optSel)
+			if optDecision.Mode == "direct" {
+				optDecision.Reason = "Reproducción directa de la versión optimizada H.264 + AAC en Cloudflare R2 (0% CPU)."
+			}
+			r2Key, mediaProfile, decision, usingOptimized = optKey, optMedia, optDecision, true
+		}
+	}
+
 	// Issue short-lived, user-bound, revocable stream tokens using isolated STREAM_TOKEN_SECRET.
 	// Allow force=transcode when direct play is unsupported, for admins, for multi-audio files
 	// (so native players unable to switch embedded tracks can fall back cleanly), or for non-universal containers/codecs.
@@ -1401,7 +1427,9 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		AllowForceTranscode: !decision.CanDirectPlay || access.IsAdmin || !isUniversalMP4 || audioSel.HasMultiple,
 	}
 	directStreamURL := a.buildDirectStreamURL(r, tokenCtx)
-	compatibleStreamURL := a.buildCompatibleStreamURL(tokenCtx, decision, mediaProfile)
+	// Live remux/transcode is delivered as HLS (6 s segments) so seeks/reconnects reuse one ffmpeg session.
+	compatibleStreamURL := a.buildHLSStreamURL(tokenCtx, decision, mediaProfile)
+	legacyMP4URL := a.buildCompatibleStreamURL(tokenCtx, decision, mediaProfile)
 
 	streamPayload := map[string]any{
 		"recommended_mode":            decision.Mode,
@@ -1410,6 +1438,10 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		"reason":                      decision.Reason,
 		"direct_stream_url":           directStreamURL,
 		"compatible_stream_url":       compatibleStreamURL,
+		"compatible_stream_format":    "hls",
+		"legacy_mp4_stream_url":       legacyMP4URL,
+		"optimized":                   usingOptimized,
+		"max_height":                  decision.MaxHeight,
 		"fallback_hls_url":            fallbackHLSVal,
 		"selected_audio_stream_index": audioSel.SelectedStreamIndex,
 		"selected_audio_track_order":  audioSel.SelectedTrackOrder,
@@ -1900,6 +1932,10 @@ func (a *API) IndexMediaItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.invalidateCatalogCache()
+	if res != nil {
+		// Background: universal H.264/AAC +faststart copy and VTT subtitles in R2.
+		go a.enqueueOptimize(context.Background(), res.ItemID)
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 

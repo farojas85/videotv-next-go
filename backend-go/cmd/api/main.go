@@ -62,6 +62,7 @@ func main() {
 	jellyfinSyncer := scanner.NewJellyfinSyncer(cfg.JellyfinURL, cfg.JellyfinAPIKey, catalogStore)
 
 	api := handlers.NewAPI(pool, cfg, r2Client, tp, mediaScanner, jellyfinSyncer)
+	api.StartBackground(ctx)
 	proxyResolver := auth.NewTrustedProxyResolver(cfg.TrustedProxies)
 
 	r := chi.NewRouter()
@@ -81,6 +82,10 @@ func main() {
 		r.Post("/auth/login", api.Login)
 		r.Get("/stream/{itemId}/direct", api.DirectStream)
 		r.Get("/stream/{itemId}/transcode", api.TranscodeStream)
+		// HLS live transcoding (6 s segments, one ffmpeg per user+video, cached on disk)
+		r.Get("/stream/{itemId}/hls/{st}/{variant}/index.m3u8", api.HLSPlaylist)
+		r.Get("/stream/{itemId}/hls/{st}/{variant}/{segment}", api.HLSSegment)
+		r.Delete("/stream/{itemId}/hls/{st}", api.HLSStop)
 
 		r.Group(func(r chi.Router) {
 			r.Use(api.RequireAuth)
