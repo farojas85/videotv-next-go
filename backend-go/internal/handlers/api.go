@@ -1427,9 +1427,17 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		AllowForceTranscode: !decision.CanDirectPlay || access.IsAdmin || !isUniversalMP4 || audioSel.HasMultiple,
 	}
 	directStreamURL := a.buildDirectStreamURL(r, tokenCtx)
-	// Live remux/transcode is delivered as HLS (6 s segments) so seeks/reconnects reuse one ffmpeg session.
-	compatibleStreamURL := a.buildHLSStreamURL(tokenCtx, decision, mediaProfile)
+	hlsStreamURL := a.buildHLSStreamURL(tokenCtx, decision, mediaProfile)
 	legacyMP4URL := a.buildCompatibleStreamURL(tokenCtx, decision, mediaProfile)
+	// Web (and clients passing ?stream_format=hls) use 6 s HLS segments; already-compiled APKs
+	// append "&force=transcode&start=..." expecting a query-string URL (/transcode?st=...).
+	useHLSCompat := clientProfile.Client == "web" || strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("stream_format")), "hls")
+	compatibleStreamURL := legacyMP4URL
+	compatibleFormat := "mp4"
+	if useHLSCompat {
+		compatibleStreamURL = hlsStreamURL
+		compatibleFormat = "hls"
+	}
 
 	streamPayload := map[string]any{
 		"recommended_mode":            decision.Mode,
@@ -1438,7 +1446,8 @@ func (a *API) ShowStream(w http.ResponseWriter, r *http.Request) {
 		"reason":                      decision.Reason,
 		"direct_stream_url":           directStreamURL,
 		"compatible_stream_url":       compatibleStreamURL,
-		"compatible_stream_format":    "hls",
+		"compatible_stream_format":    compatibleFormat,
+		"hls_stream_url":              hlsStreamURL,
 		"legacy_mp4_stream_url":       legacyMP4URL,
 		"optimized":                   usingOptimized,
 		"max_height":                  decision.MaxHeight,

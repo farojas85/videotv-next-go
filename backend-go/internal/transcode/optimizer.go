@@ -169,6 +169,7 @@ func (o *Optimizer) BuildOptimizeArgs(srcURL, outPath, videoCodec string) (args 
 	args = []string{
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "10",
+		"-fflags", "+genpts+discardcorrupt",
 		"-i", srcURL,
 		"-map", "0:v:0", "-map", "0:a?",
 		"-sn", "-dn",
@@ -179,6 +180,7 @@ func (o *Optimizer) BuildOptimizeArgs(srcURL, outPath, videoCodec string) (args 
 		args = append(args,
 			"-c:v", "libx264", "-preset", "faster", "-crf", "22",
 			"-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
+			"-vf", "scale='trunc(iw/2)*2':-2",
 			"-threads", strconv.Itoa(o.Threads),
 		)
 	}

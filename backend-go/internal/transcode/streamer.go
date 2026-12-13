@@ -165,6 +165,7 @@ func (s *Streamer) BuildFFmpegArgsWithAudio(sourceURL string, startSeconds float
 		"-reconnect", "1",
 		"-reconnect_streamed", "1",
 		"-reconnect_delay_max", "5",
+		"-fflags", "+genpts+discardcorrupt",
 	}
 
 	if startSeconds > 0 {
@@ -187,7 +188,7 @@ func (s *Streamer) BuildFFmpegArgsWithAudio(sourceURL string, startSeconds float
 			"-pix_fmt", "yuv420p",
 			"-profile:v", "high",
 			"-level:v", "4.1",
-			"-vf", "scale='min(1920,iw)':-2",
+			"-vf", "scale='trunc(min(1920,iw)/2)*2':-2",
 			"-g", "48",
 			"-keyint_min", "48",
 			"-threads", strconv.Itoa(s.ThreadsPerJob),

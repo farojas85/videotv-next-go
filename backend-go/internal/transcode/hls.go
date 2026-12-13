@@ -546,6 +546,7 @@ func (m *HLSManager) buildHLSArgs(srcURL, dir string, p HLSParams, startSeg int)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+		"-fflags", "+genpts+discardcorrupt",
 	}
 	if startSec > 0 {
 		args = append(args, "-ss", strconv.FormatFloat(startSec, 'f', 3, 64))
@@ -563,7 +564,7 @@ func (m *HLSManager) buildHLSArgs(srcURL, dir string, p HLSParams, startSeg int)
 		if threads <= 0 {
 			threads = 2
 		}
-		scale := "scale='min(1920,iw)':-2"
+		scale := "scale='trunc(min(1920,iw)/2)*2':-2"
 		if p.MaxHeight > 0 {
 			scale = fmt.Sprintf("scale=-2:'min(%d,ih)'", p.MaxHeight)
 		}
