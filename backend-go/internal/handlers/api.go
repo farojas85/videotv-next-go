@@ -1882,6 +1882,16 @@ func (a *API) ScanCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.invalidateCatalogCache()
+	if summary != nil && a.optimizer != nil {
+		items := summary.Items
+		go func() {
+			for _, it := range items {
+				if it.Error == "" && it.ItemID != "" {
+					a.enqueueOptimize(context.Background(), it.ItemID)
+				}
+			}
+		}()
+	}
 	writeJSON(w, http.StatusOK, summary)
 }
 
